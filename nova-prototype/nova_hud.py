@@ -1,11 +1,13 @@
 """
-NOVA Phase 5 Desktop HUD (Native Windows App-Mode Bridge + Direct NumPy Faster-Whisper STT & TTS)
+NOVA Phase 5.5 Desktop HUD (High-Accuracy small.en STT + 4-Mode Lang Mirroring + Jarvis Memory)
 Run: python3 nova_hud.py
 """
 import io
 import json
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import wave
@@ -19,11 +21,13 @@ from tools_os import free_web_search, inspect_folder
 from agent_browser import run_multi_step_task, STATUS_FILE
 
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
+OLLAMA_GEN_URL = "http://localhost:11434/api/generate"
 BRAIN_MODEL = "qwen2.5:3b"
 HUD_PORT = 7860
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nova_brain.db")
 
 STATE = {
-    "lang": "hinglish",
+    "lang": "auto",  # auto | hinglish | en | hi
     "pending_action": None,
 }
 STATE_LOCK = threading.Lock()
@@ -31,22 +35,185 @@ WHISPER_MODEL = None
 WHISPER_LOCK = threading.Lock()
 
 
+def init_conversation_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            ts DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_facts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fact TEXT UNIQUE NOT NULL,
+            ts DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def save_chat_turn(role: str, content: str):
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("INSERT INTO chat_history (role, content) VALUES (?, ?)", (role, content))
+    conn.commit()
+    conn.close()
+
+
+def get_recent_chat(limit: int = 8) -> list[dict]:
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute(
+        "SELECT role, content FROM chat_history ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    conn.close()
+    return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+
+
+def get_all_memorized_facts(limit: int = 20) -> list[str]:
+    conn = sqlite3.connect(DB_PATH)
+    rows = conn.execute(
+        "SELECT fact FROM user_facts ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def save_memorized_fact(fact: str):
+    clean = fact.strip()
+    if len(clean) < 4:
+        return
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("INSERT OR IGNORE INTO user_facts (fact) VALUES (?)", (clean,))
+    conn.commit()
+    conn.close()
+
+
+def auto_memorize_background(user_msg: str):
+    if len(user_msg.split()) < 3:
+        return
+    prompt = f"""Extract any permanent personal fact, preference, name, project, or important context about the user from this message.
+User message: "{user_msg}"
+If there is a fact worth remembering long-term, return JSON: {{"fact": "short clear fact"}}
+Otherwise return JSON: {{"fact": ""}}
+Return ONLY valid JSON."""
+    try:
+        res = requests.post(
+            OLLAMA_GEN_URL,
+            json={
+                "model": BRAIN_MODEL,
+                "prompt": prompt,
+                "format": "json",
+                "stream": False,
+                "options": {"temperature": 0.0, "num_ctx": 1024, "num_predict": 60},
+            },
+            timeout=25,
+        )
+        fact = json.loads(res.json().get("response", "{}")).get("fact", "").strip()
+        if fact:
+            save_memorized_fact(fact)
+            print(f"[Memory] Auto-memorized: {fact}", flush=True)
+    except Exception:
+        pass
+
+
+def resolve_pronouns_with_history(query: str, history: list[dict]) -> str:
+    q_low = query.lower()
+    pronouns = ("him", "her", "his", "that", "it", "he", "she", "unka", "uske", "iske", "unke")
+    if not history or not any(re.search(rf"\b{p}\b", q_low) for p in pronouns):
+        return query
+    recent_txt = "\n".join(f"{m['role']}: {m['content'][:160]}" for m in history[-4:])
+    prompt = f"""Rewrite the user's latest follow-up question into a standalone clear search query by replacing pronouns (him, her, it, that, unke) with the actual subject from recent conversation.
+Recent conversation:
+{recent_txt}
+
+Latest question: "{query}"
+Return ONLY the rewritten standalone question (1 line, no quotes)."""
+    try:
+        res = requests.post(
+            OLLAMA_GEN_URL,
+            json={
+                "model": BRAIN_MODEL,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.0, "num_ctx": 1024, "num_predict": 50},
+            },
+            timeout=20,
+        )
+        rewritten = res.json().get("response", "").strip().strip('"')
+        if rewritten and len(rewritten) < 150:
+            print(f"[Context] Resolved '{query}' -> '{rewritten}'", flush=True)
+            return rewritten
+    except Exception:
+        pass
+    return query
+
+
+def detect_natural_browser_command(cmd: str) -> tuple[str, str] | None:
+    m = re.search(
+        r"(?:find|search|open|look up)\s+(.+?)\s+(?:on|in)\s+([a-zA-Z0-9.-]+\.(?:com|in|org|io|net|ai))",
+        cmd,
+        re.IGNORECASE,
+    )
+    if m:
+        target_query = m.group(1).strip()
+        domain = m.group(2).strip().lower()
+        url = domain if domain.startswith("http") else f"https://{domain}"
+        return url, f"Search for {target_query}"
+    return None
+
+
+def detect_reply_language(user_text: str, mode: str) -> str:
+    if mode in ("en", "hi", "hinglish"):
+        return mode
+    if re.search(r"[\u0900-\u097F]", user_text):
+        return "hi"
+    hindi_markers = {
+        "kya", "hai", "hain", "kon", "kaun", "kaise", "kaisa", "kaisi", "kyu", "kyun",
+        "mujhe", "mera", "meri", "mere", "tum", "aap", "bata", "batao", "karo", "kar",
+        "nahi", "haan", "achha", "accha", "bhai", "yaar", "ke", "ka", "ki", "ko", "mein",
+        "par", "se", "aur", "lekin", "abhi", "uska", "unka", "iska", "baare"
+    }
+    words = set(re.findall(r"[a-zA-Z]+", user_text.lower()))
+    if words & hindi_markers:
+        return "hinglish"
+    return "en"
+
+
+def clean_stt_transcript(text: str) -> str:
+    replacements = [
+        (r"\b(?:niden|ninn|nin|n8n|n\s*eight\s*n|n\s*8\s*n|an\s*8\s*n|any\s*10|in\s*8\s*in)\b", "n8n"),
+        (r"\bfast\s*api\b", "FastAPI"),
+        (r"\bwsl\s*(?:two|2)\b", "WSL2"),
+        (r"\bo\s*llama\b", "Ollama"),
+        (r"\bsql\s*lite\b", "SQLite"),
+        (r"\bsuper\s*base\b", "Supabase"),
+        (r"\bnext\s*js\b", "Next.js"),
+        (r"\bms\s*dhoni\b", "MS Dhoni"),
+    ]
+    cleaned = text
+    for pattern, repl in replacements:
+        cleaned = re.sub(pattern, repl, cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
 def get_whisper_model():
-    """Lazy-loads local Faster-Whisper CPU model on first mic click."""
     global WHISPER_MODEL
     if WHISPER_MODEL is not None:
         return WHISPER_MODEL
     with WHISPER_LOCK:
         if WHISPER_MODEL is None:
             from faster_whisper import WhisperModel
-            print("Loading Faster-Whisper 'base' model on CPU...", flush=True)
-            WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8")
-            print("Faster-Whisper model ready.", flush=True)
+            # small.en prevents Devanagari gibberish hallucinations & excels at Indian English + Roman Hinglish
+            print("Loading Faster-Whisper 'small.en' model on CPU...", flush=True)
+            WHISPER_MODEL = WhisperModel("small.en", device="cpu", compute_type="int8")
+            print("Faster-Whisper 'small.en' model ready.", flush=True)
     return WHISPER_MODEL
 
 
 def wav_bytes_to_float32(wav_bytes: bytes) -> np.ndarray:
-    """Decodes 16-bit PCM WAV bytes directly into 1D float32 NumPy array (bypasses PyAV)."""
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         frames = wf.readframes(wf.getnframes())
         audio_int16 = np.frombuffer(frames, dtype=np.int16)
@@ -63,14 +230,14 @@ def needs_live_search(query: str) -> bool:
     if any(c in q for c in code_hints):
         return False
     triggers = (
-        "who is", "kon hai", "kaun hai", "latest", "news", "current", "today",
-        "price of", "weather", "score", "release date", "2025", "2026",
-        "update on", "tell me about", "ke baare mein", "kya hai"
+        "who is", "what is", "kon hai", "kaun hai", "latest", "news", "current", "today",
+        "price of", "weather", "score", "release date", "2025", "2026", "n8n",
+        "update on", "tell me about", "ke baare mein", "kya hai", "doing now", "more information"
     )
     return any(t in q for t in triggers)
 
 
-HUD_HTML = """<!DOCTYPE html>
+HUD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
@@ -102,10 +269,11 @@ HUD_HTML = """<!DOCTYPE html>
   .header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
   .subtitle { font-size: 12px; color: var(--muted); }
-  .header-controls { display: flex; gap: 6px; }
-  .toggle-btn {
+  .header-controls { display: flex; gap: 6px; align-items: center; }
+  .toggle-btn, .lang-select {
     background: var(--subtle); color: var(--ink); border: 1px solid var(--border);
-    border-radius: 6px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    outline: none;
   }
   .toggle-btn.active {
     background: #EEF2FF; border-color: var(--primary); color: var(--primary);
@@ -163,48 +331,54 @@ HUD_HTML = """<!DOCTYPE html>
   <div class="header">
     <div>
       <div class="title">NOVA · Neural Open Virtual Assistant</div>
-      <div class="subtitle">Local AI Agent · 16kHz Faster-Whisper Voice + Stealth Chrome</div>
+      <div class="subtitle">Jarvis Memory · Whisper small.en Acoustic STT + Auto Language Mirroring</div>
     </div>
     <div class="header-controls">
-      <button id="ttsBtn" class="toggle-btn active" onclick="toggleTTS()">Voice Reply: ON</button>
-      <button id="langBtn" class="toggle-btn" onclick="toggleLang()">Mode: Hinglish</button>
+      <button id="ttsBtn" type="button" class="toggle-btn active">Voice: ON</button>
+      <select id="langSelect" class="lang-select">
+        <option value="auto" selected>Lang: Auto (Mirror)</option>
+        <option value="hinglish">Lang: Hinglish</option>
+        <option value="en">Lang: English</option>
+        <option value="hi">Lang: Hindi</option>
+      </select>
     </div>
   </div>
 
   <div class="cmd-row">
-    <input id="cmdInput" type="text" placeholder="Type or click Mic to speak: 'MS Dhoni kon hai?' or 'do google.com Search for Python 3.13'" autofocus />
-    <button id="micBtn" class="mic-btn" onclick="toggleMic()">Mic</button>
-    <button id="runBtn" class="run-btn" onclick="sendCommand()">Run</button>
+    <input id="cmdInput" type="text" placeholder="Ask in English, Hindi, or Hinglish — e.g. 'What is n8n?' or 'MS Dhoni kaun hai?'" autofocus />
+    <button id="micBtn" type="button" class="mic-btn">Mic</button>
+    <button id="runBtn" type="button" class="run-btn">Run</button>
   </div>
 
   <div class="status-row">
-    <div id="statusLbl" class="status">Ready · Local Model: qwen2.5:3b + Faster-Whisper STT</div>
+    <div id="statusLbl" class="status">Ready · Clean Acoustic STT + Auto Language Mirror</div>
     <div id="meterWrap" class="meter-wrap"><div id="meterBar" class="meter-bar"></div></div>
   </div>
 
   <div id="safetyGate" class="safety-gate">
     <span id="safetyText" class="safety-text">Safety Gate: Approve action?</span>
     <div class="safety-actions">
-      <button class="btn-approve" onclick="decideSafety(true)">Approve</button>
-      <button class="btn-cancel" onclick="decideSafety(false)">Cancel</button>
+      <button id="approveBtn" type="button" class="btn-approve">Approve</button>
+      <button id="cancelBtn" type="button" class="btn-cancel">Cancel</button>
     </div>
   </div>
 
-  <div id="outputBox" class="output">NOVA Phase 5 Voice & Desktop HUD Ready.
-• Click "Mic" -> Speak clearly -> Click "Stop" to transcribe & auto-run.
-• Toggle "Voice Reply: ON/OFF" in the top-right to hear NOVA speak responses aloud.
-• Browser agent: "do google.com Search for Python 3.13"</div>
+  <div id="outputBox" class="output">NOVA Online.
+• Ask in English -> Replies & speaks in English. Ask in Hindi/Hinglish -> Replies & speaks in Hinglish/Hindi.
+• Click Mic -> Wait 0.5s -> Speak clearly -> Click Stop.
+• Calibrated for Indian English, Hinglish & tech terms (n8n, FastAPI, WSL2, Ollama, Docker).</div>
 
 <script>
-  let langMode = "hinglish";
+  let langMode = "auto";
   let ttsEnabled = true;
   let pollTimer = null;
 
   let isRecording = false;
-  let audioCtx = null;
+  let mediaRecorder = null;
   let mediaStream = null;
-  let scriptNode = null;
-  let recordedChunks = [];
+  let recordedBlobs = [];
+  let meterInterval = null;
+  let meterCtx = null;
 
   const inputEl = document.getElementById("cmdInput");
   const outputEl = document.getElementById("outputBox");
@@ -213,54 +387,80 @@ HUD_HTML = """<!DOCTYPE html>
   const meterBar = document.getElementById("meterBar");
   const runBtn = document.getElementById("runBtn");
   const micBtn = document.getElementById("micBtn");
+  const ttsBtn = document.getElementById("ttsBtn");
+  const langSelect = document.getElementById("langSelect");
   const safetyGate = document.getElementById("safetyGate");
   const safetyText = document.getElementById("safetyText");
 
   inputEl.addEventListener("keydown", (e) => {
     if (e.key === "Enter") sendCommand();
   });
+  runBtn.addEventListener("click", sendCommand);
+  micBtn.addEventListener("click", handleMicClick);
+  ttsBtn.addEventListener("click", toggleTTS);
+  langSelect.addEventListener("change", changeLang);
+  document.getElementById("approveBtn").addEventListener("click", () => decideSafety(true));
+  document.getElementById("cancelBtn").addEventListener("click", () => decideSafety(false));
+
+  if ("speechSynthesis" in window) {
+    window.speechSynthesis.getVoices();
+    window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+  }
+
+  function detectSpeechLang(text) {
+    if (langMode === "en") return "en-US";
+    if (langMode === "hi" || langMode === "hinglish") return "hi-IN";
+    if (/[\u0900-\u097F]/.test(text)) return "hi-IN";
+    if (/\b(hai|hain|kya|kaun|kon|kaise|mujhe|batao|karo|nahi|haan|bhai|yaar|ke|ka|ki|mein|aur)\b/i.test(text)) {
+      return "hi-IN";
+    }
+    return "en-US";
+  }
 
   function speakText(text) {
     if (!ttsEnabled || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
-    const clean = text.replace(/[#*`]/g, "").slice(0, 650);
-    if (!clean.trim()) return;
+    const clean = text
+      .replace(/[#*`]/g, "")
+      .replace(/(^|\n)\s*\d+[\.\:\)]\s*/g, "$1")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 750);
+    if (!clean) return;
     const utter = new SpeechSynthesisUtterance(clean);
-    utter.lang = langMode === "hinglish" ? "hi-IN" : "en-US";
+    const targetLang = detectSpeechLang(clean);
+    const voices = window.speechSynthesis.getVoices();
+    if (targetLang === "hi-IN") {
+      const hiVoice = voices.find(v => v.lang.toLowerCase().includes("hi")) ||
+                      voices.find(v => v.lang.toLowerCase().includes("en-in"));
+      if (hiVoice) utter.voice = hiVoice;
+      utter.lang = hiVoice ? hiVoice.lang : "en-IN";
+    } else {
+      const enVoice = voices.find(v => v.lang.toLowerCase().includes("en-us")) ||
+                      voices.find(v => v.lang.toLowerCase().startsWith("en"));
+      if (enVoice) utter.voice = enVoice;
+      utter.lang = "en-US";
+    }
     utter.rate = 1.04;
     window.speechSynthesis.speak(utter);
   }
 
   function toggleTTS() {
     ttsEnabled = !ttsEnabled;
-    const btn = document.getElementById("ttsBtn");
-    btn.textContent = ttsEnabled ? "Voice Reply: ON" : "Voice Reply: OFF";
-    btn.classList.toggle("active", ttsEnabled);
+    ttsBtn.textContent = ttsEnabled ? "Voice: ON" : "Voice: OFF";
+    ttsBtn.classList.toggle("active", ttsEnabled);
     if (!ttsEnabled && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
   }
 
-  function downsampleAndNormalize(samples, srcRate, targetRate = 16000) {
-    const ratio = srcRate / targetRate;
-    const newLen = Math.round(samples.length / ratio);
-    const out = new Float32Array(newLen);
-    let maxAmp = 0.0001;
-
-    for (let i = 0; i < newLen; i++) {
-      const idx = Math.min(samples.length - 1, Math.floor(i * ratio));
-      out[i] = samples[idx];
-      const abs = Math.abs(out[i]);
-      if (abs > maxAmp) maxAmp = abs;
-    }
-
-    if (maxAmp > 0.002 && maxAmp < 0.85) {
-      const gain = Math.min(12.0, 0.85 / maxAmp);
-      for (let i = 0; i < newLen; i++) {
-        out[i] = Math.max(-1, Math.min(1, out[i] * gain));
-      }
-    }
-    return { data: out, peak: maxAmp };
+  async function changeLang() {
+    langMode = langSelect.value;
+    await fetch("/api/lang", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({lang: langMode})
+    });
   }
 
   function encodeWAV(samples, sampleRate) {
@@ -290,89 +490,115 @@ HUD_HTML = """<!DOCTYPE html>
     return new Blob([view], { type: "audio/wav" });
   }
 
-  async function toggleMic() {
+  async function blobTo16kWav(webmBlob) {
+    const arrayBuf = await webmBlob.arrayBuffer();
+    const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const audioBuf = await decodeCtx.decodeAudioData(arrayBuf);
+    const offlineCtx = new OfflineAudioContext(1, Math.ceil(audioBuf.duration * 16000), 16000);
+    const src = offlineCtx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(offlineCtx.destination);
+    src.start(0);
+    const rendered = await offlineCtx.startRendering();
+    await decodeCtx.close();
+
+    const samples = rendered.getChannelData(0);
+    let maxAmp = 0.0001;
+    for (let i = 0; i < samples.length; i++) {
+      const a = Math.abs(samples[i]);
+      if (a > maxAmp) maxAmp = a;
+    }
+    // Gentle normalization (max 4x) to avoid amplifying background hiss into gibberish
+    if (maxAmp > 0.005 && maxAmp < 0.75) {
+      const gain = Math.min(4.0, 0.75 / maxAmp);
+      for (let i = 0; i < samples.length; i++) {
+        samples[i] = Math.max(-1, Math.min(1, samples[i] * gain));
+      }
+    }
+    return { wav: encodeWAV(samples, 16000), peak: maxAmp };
+  }
+
+  async function handleMicClick() {
     if (!isRecording) {
+      statusEl.textContent = "Requesting microphone access...";
       try {
         if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-        mediaStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-        });
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        if (audioCtx.state === "suspended") await audioCtx.resume();
-
-        const source = audioCtx.createMediaStreamSource(mediaStream);
-        scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
-        recordedChunks = [];
-
-        scriptNode.onaudioprocess = (e) => {
-          if (!isRecording) return;
-          const ch = e.inputBuffer.getChannelData(0);
-          recordedChunks.push(new Float32Array(ch));
-          let peak = 0;
-          for (let i = 0; i < ch.length; i += 16) {
-            const v = Math.abs(ch[i]);
-            if (v > peak) peak = v;
-          }
-          meterBar.style.width = Math.min(100, Math.round(peak * 350)) + "%";
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          statusEl.textContent = "Mic API unavailable. Open http://127.0.0.1:7860 in Chrome.";
+          return;
+        }
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        recordedBlobs = [];
+        mediaRecorder = new MediaRecorder(mediaStream);
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) recordedBlobs.push(e.data);
         };
-        source.connect(scriptNode);
-        scriptNode.connect(audioCtx.destination);
+        mediaRecorder.start(200);
+
+        meterCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = meterCtx.createMediaStreamSource(mediaStream);
+        const analyser = meterCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const dataArr = new Uint8Array(analyser.frequencyBinCount);
+        meterWrap.classList.add("active");
+        meterInterval = setInterval(() => {
+          analyser.getByteTimeDomainData(dataArr);
+          let maxDev = 0;
+          for (let i = 0; i < dataArr.length; i++) {
+            const dev = Math.abs(dataArr[i] - 128);
+            if (dev > maxDev) maxDev = dev;
+          }
+          meterBar.style.width = Math.min(100, Math.round((maxDev / 64) * 100)) + "%";
+        }, 80);
 
         isRecording = true;
         micBtn.textContent = "Stop";
         micBtn.classList.add("recording");
-        meterWrap.classList.add("active");
         statusEl.textContent = "Listening... Speak clearly, then click Stop.";
       } catch (err) {
-        statusEl.textContent = "Mic error: " + err;
+        statusEl.textContent = "Mic blocked (" + err.name + ") — allow Mic for 127.0.0.1:7860 in Chrome.";
       }
     } else {
       isRecording = false;
       micBtn.textContent = "Mic";
       micBtn.classList.remove("recording");
+      if (meterInterval) { clearInterval(meterInterval); meterInterval = null; }
       meterWrap.classList.remove("active");
       meterBar.style.width = "0%";
-      statusEl.textContent = "Transcribing offline with Faster-Whisper...";
+      statusEl.textContent = "Transcribing with Whisper small.en...";
 
-      const sampleRate = audioCtx ? audioCtx.sampleRate : 48000;
-      if (scriptNode) scriptNode.disconnect();
+      const stopPromise = new Promise((resolve) => {
+        mediaRecorder.onstop = resolve;
+      });
+      mediaRecorder.stop();
+      await stopPromise;
+
       if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
-      if (audioCtx) await audioCtx.close();
-
-      let totalLen = recordedChunks.reduce((acc, c) => acc + c.length, 0);
-      let merged = new Float32Array(totalLen);
-      let offset = 0;
-      for (const chunk of recordedChunks) {
-        merged.set(chunk, offset);
-        offset += chunk.length;
-      }
-
-      const processed = downsampleAndNormalize(merged, sampleRate, 16000);
-      if (processed.peak < 0.001) {
-        statusEl.textContent = "Mic captured 0 volume — check Windows default microphone device.";
-        return;
-      }
-
-      const wavBlob = encodeWAV(processed.data, 16000);
+      if (meterCtx) await meterCtx.close();
 
       try {
+        const rawBlob = new Blob(recordedBlobs, { type: mediaRecorder.mimeType || "audio/webm" });
+        const { wav, peak } = await blobTo16kWav(rawBlob);
+        if (peak < 0.002) {
+          statusEl.textContent = "Mic captured silence — speak closer to microphone.";
+          return;
+        }
         const resp = await fetch("/api/stt", {
           method: "POST",
           headers: { "Content-Type": "audio/wav" },
-          body: wavBlob
+          body: wav
         });
         const data = await resp.json();
         if (data.text && data.text.trim()) {
           inputEl.value = data.text.trim();
           statusEl.textContent = "Heard: " + data.text.trim();
           sendCommand();
-        } else if (data.error) {
-          statusEl.textContent = "STT Backend Error: " + data.error;
         } else {
-          statusEl.textContent = "No words recognized. Speak clearly for 2+ seconds.";
+          statusEl.textContent = "Could not recognize words. Speak clearly for 2+ seconds.";
         }
       } catch (err) {
-        statusEl.textContent = "STT Error: " + err;
+        statusEl.textContent = "Audio decode/STT error: " + err;
       }
     }
   }
@@ -388,7 +614,7 @@ HUD_HTML = """<!DOCTYPE html>
         const r = await fetch("/api/agent_status");
         const st = await r.json();
         if (st.logs && st.logs.length) {
-          outputEl.textContent = st.logs.join("\\n");
+          outputEl.textContent = st.logs.join("\n");
           outputEl.scrollTop = outputEl.scrollHeight;
         }
         if (st.state === "captcha") {
@@ -402,17 +628,6 @@ HUD_HTML = """<!DOCTYPE html>
     }, 800);
   }
 
-  async function toggleLang() {
-    langMode = langMode === "hinglish" ? "en" : "hinglish";
-    document.getElementById("langBtn").textContent =
-      langMode === "hinglish" ? "Mode: Hinglish" : "Mode: Simple English";
-    await fetch("/api/lang", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({lang: langMode})
-    });
-  }
-
   async function sendCommand() {
     const cmd = inputEl.value.trim();
     if (!cmd) return;
@@ -421,7 +636,7 @@ HUD_HTML = """<!DOCTYPE html>
     safetyGate.classList.remove("active");
     outputEl.textContent = "";
     runBtn.disabled = true;
-    statusEl.textContent = "Processing...";
+    statusEl.textContent = "Thinking & searching live data...";
 
     try {
       const resp = await fetch("/api/run", {
@@ -449,7 +664,7 @@ HUD_HTML = """<!DOCTYPE html>
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
-      statusEl.textContent = "Streaming local response...";
+      statusEl.textContent = "Streaming response...";
       let fullReply = "";
       while (true) {
         const {done, value} = await reader.read();
@@ -459,7 +674,7 @@ HUD_HTML = """<!DOCTYPE html>
         outputEl.textContent = fullReply;
         outputEl.scrollTop = outputEl.scrollHeight;
       }
-      statusEl.textContent = "Ready · Local Model: qwen2.5:3b + Faster-Whisper STT";
+      statusEl.textContent = "Ready · Memory & Context Saved";
       speakText(fullReply);
     } catch (err) {
       outputEl.textContent = "HUD Connection Error: " + err;
@@ -547,12 +762,18 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 model = get_whisper_model()
                 segments, _ = model.transcribe(
                     audio_np,
-                    beam_size=1,
-                    vad_filter=False,
-                    initial_prompt="Hindi, English, Hinglish voice commands like MS Dhoni kaun hai, Who is Virat Kohli, search Python.",
+                    beam_size=2,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 400},
+                    condition_on_previous_text=False,
+                    initial_prompt=(
+                        "What is n8n? Tell me about n8n workflow automation. MS Dhoni kaun hai? "
+                        "Who is Virat Kohli? FastAPI, Python, WSL2, Ollama, SQLite, Docker, Supabase, NOVA."
+                    ),
                 )
-                transcript = " ".join(seg.text.strip() for seg in segments).strip()
-                print(f"[STT] Transcript: '{transcript}'", flush=True)
+                raw_transcript = " ".join(seg.text.strip() for seg in segments).strip()
+                transcript = clean_stt_transcript(raw_transcript)
+                print(f"[STT] Raw: '{raw_transcript}' -> Cleaned: '{transcript}'", flush=True)
                 self._send_json({"text": transcript})
             except Exception as exc:
                 print(f"[STT] Error: {exc}", flush=True)
@@ -564,7 +785,7 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
 
         if self.path == "/api/lang":
             with STATE_LOCK:
-                STATE["lang"] = data.get("lang", "hinglish")
+                STATE["lang"] = data.get("lang", "auto")
             self._send_json({"ok": True})
             return
 
@@ -607,10 +828,11 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/run":
-            cmd = data.get("cmd", "").strip()
+            cmd = clean_stt_transcript(data.get("cmd", "").strip())
             lower = cmd.lower()
             brain = NovaMemoryBrain()
 
+            natural_browser = detect_natural_browser_command(cmd)
             if lower.startswith(("do ", "open ", "organize ")):
                 with STATE_LOCK:
                     STATE["pending_action"] = cmd
@@ -619,24 +841,40 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                     "message": f"Safety Gate: Allow NOVA to execute '{cmd}'?"
                 })
                 return
+            elif natural_browser:
+                url_arg, goal_arg = natural_browser
+                mapped_cmd = f"do {url_arg} {goal_arg}"
+                save_chat_turn("user", cmd)
+                with STATE_LOCK:
+                    STATE["pending_action"] = mapped_cmd
+                self._send_json({
+                    "type": "safety",
+                    "message": f"Safety Gate: Allow NOVA to open {url_arg} and {goal_arg}?"
+                })
+                return
 
             if lower.startswith("files "):
                 self._send_json({"text": inspect_folder(cmd[6:].strip()), "status": "Folder inspected."})
                 return
 
-            if lower.startswith("teach "):
-                rule = cmd[6:].strip()
-                brain.remember_correction("HUD preference", rule)
-                self._send_json({"text": f"Saved permanent rule: {rule}", "status": "Memory updated."})
+            if lower.startswith(("teach ", "remember ")):
+                rule = cmd.split(" ", 1)[1].strip()
+                brain.remember_correction("User preference", rule)
+                save_memorized_fact(rule)
+                self._send_json({"text": f"Got it. Memorized permanently: {rule}", "status": "Memory updated."})
                 return
 
-            if lower == "memory":
+            if lower in ("memory", "what do you remember", "show memory"):
                 rules = brain.list_rules()
-                txt = "No saved rules yet." if not rules else "\n".join(
-                    f"#{r['id']} ({r['category']}): {r['rule']}" for r in rules
-                )
+                facts = get_all_memorized_facts()
+                lines = [f"• {f}" for f in facts] + [f"• [{r['category']}] {r['rule']}" for r in rules]
+                txt = "Nothing memorized yet. Tell me any fact or preference!" if not lines else "Here is what I remember:\n" + "\n".join(lines)
                 self._send_json({"text": txt, "status": "Memory loaded."})
                 return
+
+            recent_history = get_recent_chat(limit=6)
+            resolved_query = resolve_pronouns_with_history(cmd, recent_history)
+            save_chat_turn("user", cmd)
 
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -657,48 +895,66 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     client_disconnected = True
 
+            full_assistant_reply = ""
             try:
                 web_results = None
-                question = cmd
                 if lower.startswith("search "):
-                    q = cmd[7:].strip()
+                    q = resolved_query[7:].strip()
                     web_results = free_web_search(q)
-                    question = f"Answer clearly using these live search results: {q}"
-                elif needs_live_search(cmd):
-                    web_results = free_web_search(cmd)
+                elif needs_live_search(resolved_query) or resolved_query != cmd:
+                    web_results = free_web_search(resolved_query)
 
-                rules = brain.recall_relevant_rules(question)
-                context_parts = []
+                rules = brain.recall_relevant_rules(resolved_query)
+                facts = get_all_memorized_facts(limit=15)
+
+                memory_block = []
+                if facts:
+                    memory_block.append("MEMORIZED FACTS ABOUT USER:\n" + "\n".join(f"- {f}" for f in facts))
                 if rules:
-                    rules_text = "\n".join(f"- {r['rule']}" for r in rules)
-                    context_parts.append(f"USER'S LEARNED PREFERENCES:\n{rules_text}")
+                    memory_block.append("USER PREFERENCES:\n" + "\n".join(f"- {r['rule']}" for r in rules))
                 if web_results:
-                    context_parts.append(f"LIVE WEB SEARCH RESULTS:\n{web_results}")
+                    memory_block.append("LIVE WEB SEARCH RESULTS (use these exact facts):\n" + web_results)
 
                 with STATE_LOCK:
-                    lang_mode = STATE["lang"]
+                    selected_mode = STATE["lang"]
 
-                lang_instruction = (
-                    "Explain in simple, friendly Hinglish (Hindi + English mix) using short numbered steps (1, 2, 3)."
-                    if lang_mode == "hinglish"
-                    else "Explain in clear, simple beginner-friendly English using short numbered steps (1, 2, 3)."
-                )
+                effective_lang = detect_reply_language(cmd, selected_mode)
+
+                if effective_lang == "en":
+                    lang_instruction = (
+                        "Reply ONLY in clear, natural English. "
+                        "Do NOT use numbered lists (no 1., 2., 3.) or bullet points—write smooth, natural sentences."
+                    )
+                elif effective_lang == "hi":
+                    lang_instruction = (
+                        "Reply ONLY in natural Hindi (Devanagari script, e.g. नमस्ते, n8n एक वर्कफ़्लो ऑटोमेशन टूल है). "
+                        "Do NOT use numbered lists (no 1., 2., 3.) or bullet points—write smooth sentences."
+                    )
+                else:
+                    lang_instruction = (
+                        "Reply in natural, conversational Hinglish (Hindi + English mix in Roman script). "
+                        "Do NOT use numbered lists (no 1., 2., 3.) or bullet points—write smooth, clear sentences."
+                    )
 
                 system_prompt = (
-                    f"You are NOVA (Neural Open Virtual Assistant), a calm Linux Desktop AI agent.\n"
+                    "You are NOVA, a highly intelligent personal AI assistant modeled after JARVIS. "
+                    "You remember past conversation turns and memorized user facts.\n"
                     f"{lang_instruction}\n"
-                    "When LIVE WEB SEARCH RESULTS are provided, use them directly for accurate facts."
+                    "Never tell the user to 'pip install' tools—you already have live web search and browser control built in."
                 )
 
-                full_msg = "\n\n".join(context_parts + [f"USER REQUEST: {question}"])
+                messages = [{"role": "system", "content": system_prompt}]
+                for turn in recent_history[-4:]:
+                    messages.append({"role": turn["role"], "content": turn["content"]})
+
+                user_payload = "\n\n".join(memory_block + [f"USER: {resolved_query}"])
+                messages.append({"role": "user", "content": user_payload})
+
                 payload = {
                     "model": BRAIN_MODEL,
                     "stream": True,
-                    "options": {"num_ctx": 2048, "temperature": 0.25},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": full_msg},
-                    ],
+                    "options": {"num_ctx": 3072, "temperature": 0.3},
+                    "messages": messages,
                 }
 
                 with requests.post(OLLAMA_CHAT_URL, json=payload, stream=True, timeout=120) as resp:
@@ -709,7 +965,17 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                         chunk = json.loads(line.decode("utf-8"))
                         token = chunk.get("message", {}).get("content", "")
                         if token:
+                            full_assistant_reply += token
                             send_chunk(token)
+
+                if full_assistant_reply.strip():
+                    save_chat_turn("assistant", full_assistant_reply.strip())
+                    threading.Thread(
+                        target=auto_memorize_background,
+                        args=(cmd,),
+                        daemon=True,
+                    ).start()
+
             except requests.exceptions.ConnectionError:
                 send_chunk("Ollama is not running. Start it with: nohup ollama serve &")
             except Exception as exc:
@@ -733,7 +999,7 @@ def launch_windows_app_window(url: str):
     for exe in chrome_paths:
         if os.path.exists(exe):
             subprocess.Popen(
-                [exe, f"--app={url}", "--window-size=840,580"],
+                [exe, f"--app={url}", "--window-size=860,600"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -743,9 +1009,10 @@ def launch_windows_app_window(url: str):
 
 
 def main():
+    init_conversation_db()
     server = ThreadingHTTPServer(("0.0.0.0", HUD_PORT), NovaHUDHandler)
     url = f"http://127.0.0.1:{HUD_PORT}"
-    print(f"NOVA Phase 5 Desktop HUD live at {url} (Keep this terminal open while using HUD)")
+    print(f"NOVA Jarvis-Memory HUD live at {url} (Keep this terminal open while using HUD)")
     threading.Timer(0.4, launch_windows_app_window, args=(url,)).start()
     try:
         server.serve_forever()
