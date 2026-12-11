@@ -1,0 +1,7 @@
+# 100% Free & Open-Source Dependencies for NOVA Phase 2
+requests>=2.32.0
+playwright>=1.49.0
+pyautogui>=0.9.54
+pillow>=10.4.0
+ddgs>=9.0.0
+
