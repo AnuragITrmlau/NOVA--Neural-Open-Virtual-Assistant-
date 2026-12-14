@@ -1,5 +1,5 @@
 """
-NOVA Phase 5.5 Desktop HUD (High-Accuracy small.en STT + 4-Mode Lang Mirroring + Jarvis Memory)
+NOVA Phase 8.3 Desktop HUD (Deduplicated STT + Smart Windows App Launcher + Clipboard & File Q&A)
 Run: python3 nova_hud.py
 """
 import io
@@ -19,6 +19,8 @@ import requests
 from memory_brain import NovaMemoryBrain
 from tools_os import free_web_search, inspect_folder
 from agent_browser import run_multi_step_task, STATUS_FILE
+from file_rag import read_target_context
+from win_bridge import get_windows_clipboard, resolve_windows_launch_target, launch_on_windows
 
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
 OLLAMA_GEN_URL = "http://localhost:11434/api/generate"
@@ -92,11 +94,15 @@ def save_memorized_fact(fact: str):
 
 
 def auto_memorize_background(user_msg: str):
-    if len(user_msg.split()) < 3:
+    q = user_msg.strip()
+    if len(q.split()) < 4 or q.endswith("?") or re.match(r"^(what|who|how|why|when|where|tell me|explain|read|summarize|clipboard|open|launch|kya|kaun|kaise)\b", q, re.I):
         return
-    prompt = f"""Extract any permanent personal fact, preference, name, project, or important context about the user from this message.
-User message: "{user_msg}"
-If there is a fact worth remembering long-term, return JSON: {{"fact": "short clear fact"}}
+    if not re.search(r"\b(my name|i am|i'm|i work|i live|my project|mera naam|main|remember)\b", q, re.I):
+        return
+    prompt = f"""Extract ONLY an explicit personal fact stated by the user about themselves (name, job, location, preference).
+Do NOT extract topics they merely asked about.
+User message: "{q}"
+If an explicit personal fact exists, return JSON: {{"fact": "short clear fact"}}
 Otherwise return JSON: {{"fact": ""}}
 Return ONLY valid JSON."""
     try:
@@ -165,6 +171,44 @@ def detect_natural_browser_command(cmd: str) -> tuple[str, str] | None:
     return None
 
 
+def parse_file_qa_command(cmd: str) -> tuple[str, str] | None:
+    m = re.match(r"^(read|summarize|analyze)\s+(\"[^\"]+\"|'[^']+'|\S+)(?:\s+(.*))?$", cmd.strip(), re.I)
+    if not m:
+        return None
+    action = m.group(1).lower()
+    raw_path = m.group(2).strip().strip('"').strip("'")
+    if raw_path.lower() == "clipboard":
+        return None
+    question = (m.group(3) or "").strip()
+    if not question:
+        question = (
+            "Provide a clear, concise summary of this file or document and its key points."
+            if action in ("summarize", "read")
+            else "Analyze this file/document and explain how it works."
+        )
+    return raw_path, question
+
+
+def parse_clipboard_command(cmd: str) -> str | None:
+    m = re.match(r"^(?:(?:read|summarize|explain|analyze|check)\s+)?clipboard(?:\s+(.*))?$", cmd.strip(), re.I)
+    if not m:
+        return None
+    q = (m.group(1) or "").strip()
+    return q if q else "Summarize or explain the copied clipboard content clearly."
+
+
+def get_system_health_summary() -> str:
+    try:
+        mem_out = subprocess.check_output(["free", "-h"], text=True).splitlines()
+        ram_line = mem_out[1].split() if len(mem_out) > 1 else []
+        ram_info = f"WSL2 RAM: {ram_line[2]} used / {ram_line[1]} total" if len(ram_line) >= 3 else "RAM info unavailable"
+        uptime_info = subprocess.check_output(["uptime", "-p"], text=True).strip()
+        ollama_ok = "Running" if subprocess.call(["pgrep", "-x", "ollama"], stdout=subprocess.DEVNULL) == 0 else "Stopped"
+        return f"System Health:\n• {ram_info}\n• Uptime: {uptime_info}\n• Ollama Engine: {ollama_ok}\n• Active Model: {BRAIN_MODEL}"
+    except Exception as exc:
+        return f"System check error: {exc}"
+
+
 def detect_reply_language(user_text: str, mode: str) -> str:
     if mode in ("en", "hi", "hinglish"):
         return mode
@@ -183,6 +227,18 @@ def detect_reply_language(user_text: str, mode: str) -> str:
 
 
 def clean_stt_transcript(text: str) -> str:
+    # Collapse repeated comma/period-separated STT phrases e.g. "Open antigravity, open antigravity." -> "Open antigravity"
+    parts = [p.strip().rstrip(".!?") for p in re.split(r"[,;]+", text) if p.strip()]
+    if len(parts) > 1:
+        deduped = []
+        seen = set()
+        for p in parts:
+            key = re.sub(r"[^a-zA-Z0-9]", "", p).lower()
+            if key and key not in seen:
+                seen.add(key)
+                deduped.append(p)
+        text = ", ".join(deduped)
+
     replacements = [
         (r"\b(?:niden|ninn|nin|n8n|n\s*eight\s*n|n\s*8\s*n|an\s*8\s*n|any\s*10|in\s*8\s*in)\b", "n8n"),
         (r"\bfast\s*api\b", "FastAPI"),
@@ -192,11 +248,13 @@ def clean_stt_transcript(text: str) -> str:
         (r"\bsuper\s*base\b", "Supabase"),
         (r"\bnext\s*js\b", "Next.js"),
         (r"\bms\s*dhoni\b", "MS Dhoni"),
+        (r"\bvs\s*code\b", "vs code"),
+        (r"\banti[\s\-]*gravity\b", "antigravity"),
     ]
     cleaned = text
     for pattern, repl in replacements:
         cleaned = re.sub(pattern, repl, cleaned, flags=re.IGNORECASE)
-    return cleaned.strip()
+    return cleaned.strip().rstrip(".")
 
 
 def get_whisper_model():
@@ -206,7 +264,6 @@ def get_whisper_model():
     with WHISPER_LOCK:
         if WHISPER_MODEL is None:
             from faster_whisper import WhisperModel
-            # small.en prevents Devanagari gibberish hallucinations & excels at Indian English + Roman Hinglish
             print("Loading Faster-Whisper 'small.en' model on CPU...", flush=True)
             WHISPER_MODEL = WhisperModel("small.en", device="cpu", compute_type="int8")
             print("Faster-Whisper 'small.en' model ready.", flush=True)
@@ -231,7 +288,7 @@ def needs_live_search(query: str) -> bool:
         return False
     triggers = (
         "who is", "what is", "kon hai", "kaun hai", "latest", "news", "current", "today",
-        "price of", "weather", "score", "release date", "2025", "2026", "n8n",
+        "price of", "weather", "score", "release date", "2025", "2026",
         "update on", "tell me about", "ke baare mein", "kya hai", "doing now", "more information"
     )
     return any(t in q for t in triggers)
@@ -331,7 +388,7 @@ HUD_HTML = r"""<!DOCTYPE html>
   <div class="header">
     <div>
       <div class="title">NOVA · Neural Open Virtual Assistant</div>
-      <div class="subtitle">Jarvis Memory · Whisper small.en Acoustic STT + Auto Language Mirroring</div>
+      <div class="subtitle">Phase 8.3 · Smart Windows App Launcher + Clipboard Q&A + PDF/DOCX/Code Reader</div>
     </div>
     <div class="header-controls">
       <button id="ttsBtn" type="button" class="toggle-btn active">Voice: ON</button>
@@ -345,13 +402,13 @@ HUD_HTML = r"""<!DOCTYPE html>
   </div>
 
   <div class="cmd-row">
-    <input id="cmdInput" type="text" placeholder="Ask in English, Hindi, or Hinglish — e.g. 'What is n8n?' or 'MS Dhoni kaun hai?'" autofocus />
+    <input id="cmdInput" type="text" placeholder="Try: 'open antigravity', 'read clipboard', 'read C:\path\file.pdf', or 'system status'" autofocus />
     <button id="micBtn" type="button" class="mic-btn">Mic</button>
     <button id="runBtn" type="button" class="run-btn">Run</button>
   </div>
 
   <div class="status-row">
-    <div id="statusLbl" class="status">Ready · Clean Acoustic STT + Auto Language Mirror</div>
+    <div id="statusLbl" class="status">Ready · Phase 8.3 Windows Bridge + PDF/DOCX + Clipboard Q&A</div>
     <div id="meterWrap" class="meter-wrap"><div id="meterBar" class="meter-bar"></div></div>
   </div>
 
@@ -363,10 +420,11 @@ HUD_HTML = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <div id="outputBox" class="output">NOVA Online.
-• Ask in English -> Replies & speaks in English. Ask in Hindi/Hinglish -> Replies & speaks in Hinglish/Hindi.
-• Click Mic -> Wait 0.5s -> Speak clearly -> Click Stop.
-• Calibrated for Indian English, Hinglish & tech terms (n8n, FastAPI, WSL2, Ollama, Docker).</div>
+  <div id="outputBox" class="output">NOVA Online (Phase 8.3).
+• Windows App Control: Type or say 'open antigravity', 'open vs code', 'open chrome', or 'open C:\PROJECTS\NOVA'.
+• Clipboard Q&A: Copy any error or text (Ctrl+C) and type 'read clipboard' or 'clipboard fix this error'.
+• Document & Code Reader: Type 'read <path.pdf / .docx / .py>' or 'summarize <path>'.
+• System Health: Type 'system status' to inspect WSL2 RAM cap and Ollama daemon.</div>
 
 <script>
   let langMode = "auto";
@@ -508,7 +566,6 @@ HUD_HTML = r"""<!DOCTYPE html>
       const a = Math.abs(samples[i]);
       if (a > maxAmp) maxAmp = a;
     }
-    // Gentle normalization (max 4x) to avoid amplifying background hiss into gibberish
     if (maxAmp > 0.005 && maxAmp < 0.75) {
       const gain = Math.min(4.0, 0.75 / maxAmp);
       for (let i = 0; i < samples.length; i++) {
@@ -636,7 +693,7 @@ HUD_HTML = r"""<!DOCTYPE html>
     safetyGate.classList.remove("active");
     outputEl.textContent = "";
     runBtn.disabled = true;
-    statusEl.textContent = "Thinking & searching live data...";
+    statusEl.textContent = "Thinking & processing context...";
 
     try {
       const resp = await fetch("/api/run", {
@@ -767,8 +824,8 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                     vad_parameters={"min_silence_duration_ms": 400},
                     condition_on_previous_text=False,
                     initial_prompt=(
-                        "What is n8n? Tell me about n8n workflow automation. MS Dhoni kaun hai? "
-                        "Who is Virat Kohli? FastAPI, Python, WSL2, Ollama, SQLite, Docker, Supabase, NOVA."
+                        "Open antigravity, open vs code, open chrome, open notepad, "
+                        "read clipboard, system status, FastAPI, Python, WSL2, Ollama, SQLite, Docker, NOVA."
                     ),
                 )
                 raw_transcript = " ".join(seg.text.strip() for seg in segments).strip()
@@ -815,10 +872,10 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                     "status": "Browser agent running...",
                     "poll": True,
                 })
-            elif lower.startswith("open "):
-                target = cmd[5:].strip()
-                subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self._send_json({"text": f"Opened '{target}' cleanly.", "status": "Action executed."})
+            elif lower.startswith(("open ", "launch ")):
+                raw_target = cmd.split(" ", 1)[1].strip()
+                result_msg = launch_on_windows(raw_target)
+                self._send_json({"text": result_msg, "status": "Windows action executed."})
             elif lower.startswith("organize "):
                 folder = Path(cmd[9:].strip()).expanduser().resolve()
                 self._send_json({
@@ -832,13 +889,37 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
             lower = cmd.lower()
             brain = NovaMemoryBrain()
 
+            if lower in ("system status", "health", "check system", "ram status"):
+                self._send_json({"text": get_system_health_summary(), "status": "System status checked."})
+                return
+
             natural_browser = detect_natural_browser_command(cmd)
-            if lower.startswith(("do ", "open ", "organize ")):
+            is_open_cmd = False
+            if lower.startswith(("open ", "launch ")):
+                after_open = cmd.split(" ", 1)[1].strip()
+                if after_open and not re.match(r"^(what|why|how|who|when|where|kya|kaun)\b", after_open, re.I):
+                    is_open_cmd = True
+
+            if lower.startswith(("do ", "organize ")) or is_open_cmd:
+                if is_open_cmd:
+                    raw_t = cmd.split(" ", 1)[1].strip()
+                    resolved_target, label = resolve_windows_launch_target(raw_t)
+                    if not resolved_target or label.startswith("NOT_FOUND:"):
+                        missing = label.split(":", 1)[-1]
+                        self._send_json({
+                            "text": f"PC app '{missing}' not found in Windows Start Menu, Desktop, or Program Files.",
+                            "status": "App not found."
+                        })
+                        return
+                    gate_msg = f"Safety Gate: Allow NOVA to launch {label} on Windows?"
+                else:
+                    gate_msg = f"Safety Gate: Allow NOVA to execute '{cmd}'?"
+
                 with STATE_LOCK:
                     STATE["pending_action"] = cmd
                 self._send_json({
                     "type": "safety",
-                    "message": f"Safety Gate: Allow NOVA to execute '{cmd}'?"
+                    "message": gate_msg,
                 })
                 return
             elif natural_browser:
@@ -872,8 +953,34 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 self._send_json({"text": txt, "status": "Memory loaded."})
                 return
 
+            # Phase 8: Check for Windows Clipboard Q&A
+            clip_question = parse_clipboard_command(cmd)
+            extra_context_block = ""
+            effective_user_query = cmd
+            has_grounded_context = False
+
+            if clip_question is not None:
+                clip_text, clip_status = get_windows_clipboard()
+                if not clip_text:
+                    self._send_json({"text": clip_status, "status": "Clipboard empty."})
+                    return
+                extra_context_block = f"WINDOWS CLIPBOARD CONTENT ({clip_status}):\n```\n{clip_text}\n```"
+                effective_user_query = clip_question
+                has_grounded_context = True
+            else:
+                file_qa = parse_file_qa_command(cmd)
+                if file_qa:
+                    raw_path, question = file_qa
+                    ctx_text, status_msg = read_target_context(raw_path)
+                    if not ctx_text:
+                        self._send_json({"text": status_msg, "status": "File read error."})
+                        return
+                    extra_context_block = f"LOCAL DOCUMENT / CODEBASE CONTEXT ({status_msg}):\n{ctx_text}"
+                    effective_user_query = question
+                    has_grounded_context = True
+
             recent_history = get_recent_chat(limit=6)
-            resolved_query = resolve_pronouns_with_history(cmd, recent_history)
+            resolved_query = effective_user_query if has_grounded_context else resolve_pronouns_with_history(cmd, recent_history)
             save_chat_turn("user", cmd)
 
             self.send_response(200)
@@ -898,18 +1005,23 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
             full_assistant_reply = ""
             try:
                 web_results = None
-                if lower.startswith("search "):
-                    q = resolved_query[7:].strip()
-                    web_results = free_web_search(q)
-                elif needs_live_search(resolved_query) or resolved_query != cmd:
-                    web_results = free_web_search(resolved_query)
+                if not has_grounded_context:
+                    if lower.startswith("search "):
+                        q = resolved_query[7:].strip()
+                        web_results = free_web_search(q)
+                    elif needs_live_search(resolved_query) or resolved_query != cmd:
+                        web_results = free_web_search(resolved_query)
 
-                rules = brain.recall_relevant_rules(resolved_query)
-                facts = get_all_memorized_facts(limit=15)
+                is_greeting = bool(re.match(r"^(hi|hello|hey|namaste|yo|good morning|good evening|hello nova|hi nova|hey nova)[!.?\s]*$", cmd.strip(), re.I))
+
+                rules = [] if is_greeting else brain.recall_relevant_rules(resolved_query)
+                facts = [] if is_greeting else get_all_memorized_facts(limit=10)
 
                 memory_block = []
+                if extra_context_block:
+                    memory_block.append(extra_context_block)
                 if facts:
-                    memory_block.append("MEMORIZED FACTS ABOUT USER:\n" + "\n".join(f"- {f}" for f in facts))
+                    memory_block.append("BACKGROUND USER FACTS (reference ONLY if directly relevant):\n" + "\n".join(f"- {f}" for f in facts))
                 if rules:
                     memory_block.append("USER PREFERENCES:\n" + "\n".join(f"- {r['rule']}" for r in rules))
                 if web_results:
@@ -923,29 +1035,30 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 if effective_lang == "en":
                     lang_instruction = (
                         "Reply ONLY in clear, natural English. "
-                        "Do NOT use numbered lists (no 1., 2., 3.) or bullet points—write smooth, natural sentences."
+                        "Write smooth, natural sentences."
                     )
                 elif effective_lang == "hi":
                     lang_instruction = (
-                        "Reply ONLY in natural Hindi (Devanagari script, e.g. नमस्ते, n8n एक वर्कफ़्लो ऑटोमेशन टूल है). "
-                        "Do NOT use numbered lists (no 1., 2., 3.) or bullet points—write smooth sentences."
+                        "Reply ONLY in natural Hindi (Devanagari script, e.g. नमस्ते, मैं आपकी कैसे मदद कर सकता हूँ?). "
+                        "Write smooth sentences."
                     )
                 else:
                     lang_instruction = (
                         "Reply in natural, conversational Hinglish (Hindi + English mix in Roman script). "
-                        "Do NOT use numbered lists (no 1., 2., 3.) or bullet points—write smooth, clear sentences."
+                        "Write smooth, clear sentences."
                     )
 
                 system_prompt = (
-                    "You are NOVA, a highly intelligent personal AI assistant modeled after JARVIS. "
-                    "You remember past conversation turns and memorized user facts.\n"
+                    "You are NOVA, a calm, sharp personal AI assistant modeled after JARVIS.\n"
                     f"{lang_instruction}\n"
-                    "Never tell the user to 'pip install' tools—you already have live web search and browser control built in."
+                    "If the user greets you (e.g. 'Hello NOVA'), respond with a brief, natural greeting and ask how you can help—do NOT bring up random past topics or memorized facts unprompted. "
+                    "Never tell the user to 'pip install' tools."
                 )
 
                 messages = [{"role": "system", "content": system_prompt}]
-                for turn in recent_history[-4:]:
-                    messages.append({"role": turn["role"], "content": turn["content"]})
+                if not is_greeting and not has_grounded_context:
+                    for turn in recent_history[-4:]:
+                        messages.append({"role": turn["role"], "content": turn["content"]})
 
                 user_payload = "\n\n".join(memory_block + [f"USER: {resolved_query}"])
                 messages.append({"role": "user", "content": user_payload})
@@ -953,7 +1066,7 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 payload = {
                     "model": BRAIN_MODEL,
                     "stream": True,
-                    "options": {"num_ctx": 3072, "temperature": 0.3},
+                    "options": {"num_ctx": 4096 if has_grounded_context else 3072, "temperature": 0.3},
                     "messages": messages,
                 }
 
@@ -970,11 +1083,12 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
 
                 if full_assistant_reply.strip():
                     save_chat_turn("assistant", full_assistant_reply.strip())
-                    threading.Thread(
-                        target=auto_memorize_background,
-                        args=(cmd,),
-                        daemon=True,
-                    ).start()
+                    if not has_grounded_context:
+                        threading.Thread(
+                            target=auto_memorize_background,
+                            args=(cmd,),
+                            daemon=True,
+                        ).start()
 
             except requests.exceptions.ConnectionError:
                 send_chunk("Ollama is not running. Start it with: nohup ollama serve &")
@@ -1012,7 +1126,7 @@ def main():
     init_conversation_db()
     server = ThreadingHTTPServer(("0.0.0.0", HUD_PORT), NovaHUDHandler)
     url = f"http://127.0.0.1:{HUD_PORT}"
-    print(f"NOVA Jarvis-Memory HUD live at {url} (Keep this terminal open while using HUD)")
+    print(f"NOVA Phase 8.3 HUD live at {url} (Keep this terminal open while using HUD)")
     threading.Timer(0.4, launch_windows_app_window, args=(url,)).start()
     try:
         server.serve_forever()
