@@ -45,6 +45,10 @@ from win_bridge import (
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
 OLLAMA_GEN_URL = "http://localhost:11434/api/generate"
 BRAIN_MODEL = "qwen2.5:3b"
+OLLAMA_NUM_CTX = 2048
+OLLAMA_GROUNDED_NUM_CTX = 3072
+OLLAMA_NUM_THREAD = 4
+OLLAMA_KEEP_ALIVE = "5m"
 HUD_PORT = 7860
 HUD_TOKEN = secrets.token_urlsafe(32)
 ALLOWED_HOSTS = {f"127.0.0.1:{HUD_PORT}", f"localhost:{HUD_PORT}"}
@@ -143,9 +147,8 @@ def save_memorized_fact(fact: str):
 
 
 _LLM_ROUTER_HINT_RE = re.compile(
-    r"\b(?:screen|display|monitor|battery|charge|charging|wifi|wi-fi|internet|network|"
-    r"volume|louder|quieter|mute|unmute|screenshot|snap|capture|open|launch|start|kholo|khol|"
-    r"chalu|clipboard|copied|remind|reminder|yaad|read|summarize|analyze|pdf|docx)\b",
+    r"(?:\.(?:py|js)\b|\b(?:screen|display|battery|wifi|wi-fi|volume|mute|unmute|"
+    r"screenshot|open|launch|start|khol\w*|chalu|clipboard|remind\w*|file|pdf|docx|folder)\b)",
     re.IGNORECASE,
 )
 
@@ -204,7 +207,13 @@ def classify_intent_with_llm(cmd: str) -> dict:
                 ],
                 "format": "json",
                 "stream": False,
-                "options": {"temperature": 0.0, "num_ctx": 1024, "num_predict": 96},
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {
+                    "temperature": 0.0,
+                    "num_ctx": OLLAMA_NUM_CTX,
+                    "num_thread": OLLAMA_NUM_THREAD,
+                    "num_predict": 60,
+                },
             },
             timeout=15,
         )
@@ -382,7 +391,13 @@ Return ONLY valid JSON."""
                 "prompt": prompt,
                 "format": "json",
                 "stream": False,
-                "options": {"temperature": 0.0, "num_ctx": 1024, "num_predict": 60},
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {
+                    "temperature": 0.0,
+                    "num_ctx": OLLAMA_NUM_CTX,
+                    "num_thread": OLLAMA_NUM_THREAD,
+                    "num_predict": 60,
+                },
             },
             timeout=25,
         )
@@ -413,7 +428,13 @@ Return ONLY the rewritten standalone question (1 line, no quotes)."""
                 "model": BRAIN_MODEL,
                 "prompt": prompt,
                 "stream": False,
-                "options": {"temperature": 0.0, "num_ctx": 1024, "num_predict": 50},
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {
+                    "temperature": 0.0,
+                    "num_ctx": OLLAMA_NUM_CTX,
+                    "num_thread": OLLAMA_NUM_THREAD,
+                    "num_predict": 50,
+                },
             },
             timeout=20,
         )
@@ -1612,7 +1633,8 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                     try:
                         segments, _ = model.transcribe(
                             audio_np,
-                            beam_size=2,
+                            beam_size=1,
+                            best_of=1,
                             vad_filter=True,
                             vad_parameters={"min_silence_duration_ms": 400},
                             condition_on_previous_text=False,
@@ -1735,8 +1757,8 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
 
             clauses = parse_compound_or_single_intents(cmd)
 
-            # LLM intent classifier fallback when no deterministic rule matched
-            if clauses is None and not lower.startswith("search "):
+            # LLM intent classifier fallback ONLY when desktop/tool keywords are present
+            if clauses is None and not lower.startswith("search ") and should_invoke_llm_classifier(cmd):
                 intent = classify_intent_with_llm(cmd)
                 tool = intent.get("tool", "chat")
                 if tool == "screen_ocr":
@@ -1881,13 +1903,18 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
 
             recent_history = get_recent_chat(limit=6)
             is_explicit_search = (not has_grounded_context) and lower.startswith("search ")
+            should_search = False
             if has_grounded_context:
                 resolved_query = effective_user_query
             elif is_explicit_search:
+                should_search = True
                 raw_search_topic = cmd[7:].strip()
                 resolved_query = resolve_pronouns_with_history(raw_search_topic, recent_history)
-            else:
+            elif needs_live_search(cmd):
+                should_search = True
                 resolved_query = resolve_pronouns_with_history(cmd, recent_history)
+            else:
+                resolved_query = cmd
             save_chat_turn("user", cmd)
 
             self.send_response(200)
@@ -1920,12 +1947,9 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                     full_assistant_reply += prefix_txt
 
                 web_results = None
-                if not has_grounded_context:
-                    if is_explicit_search:
-                        q = resolved_query[7:].strip() if resolved_query.lower().startswith("search ") else resolved_query.strip()
-                        web_results = free_web_search(q)
-                    elif needs_live_search(resolved_query) or resolved_query != cmd:
-                        web_results = free_web_search(resolved_query)
+                if should_search:
+                    q = resolved_query[7:].strip() if (is_explicit_search and resolved_query.lower().startswith("search ")) else resolved_query.strip()
+                    web_results = free_web_search(q)
 
                 is_greeting = bool(re.match(r"^(hi|hello|hey|namaste|yo|good morning|good evening|hello nova|hi nova|hey nova)[!.?\s]*$", cmd.strip(), re.I))
 
@@ -1981,10 +2005,17 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 user_payload = "\n\n".join(memory_block + [f"USER: {resolved_query}"])
                 messages.append({"role": "user", "content": user_payload})
 
+                ctx_size = OLLAMA_GROUNDED_NUM_CTX if len(extra_context_block) > 3500 else OLLAMA_NUM_CTX
                 payload = {
                     "model": BRAIN_MODEL,
                     "stream": True,
-                    "options": {"num_ctx": 4096 if has_grounded_context else 3072, "temperature": 0.3},
+                    "keep_alive": OLLAMA_KEEP_ALIVE,
+                    "options": {
+                        "num_ctx": ctx_size,
+                        "num_thread": OLLAMA_NUM_THREAD,
+                        "num_predict": 450,
+                        "temperature": 0.3,
+                    },
                     "messages": messages,
                 }
 
@@ -2048,10 +2079,34 @@ def launch_windows_app_window(url: str):
         subprocess.Popen(["cmd.exe", "/c", "start", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def prewarm_models():
+    """Pre-warm Whisper and Ollama in the background after boot so the first command has zero cold-start delay."""
+    try:
+        get_whisper_model()
+    except Exception:
+        pass
+    try:
+        requests.post(
+            OLLAMA_GEN_URL,
+            json={
+                "model": BRAIN_MODEL,
+                "prompt": "",
+                "stream": False,
+                "keep_alive": OLLAMA_KEEP_ALIVE,
+                "options": {"num_ctx": OLLAMA_NUM_CTX, "num_thread": OLLAMA_NUM_THREAD},
+            },
+            timeout=30,
+        )
+        print("[Prewarm] Whisper 'base' + Ollama qwen2.5:3b warmed (num_ctx=2048, keep_alive=5m).", flush=True)
+    except Exception:
+        pass
+
+
 def main():
     init_conversation_db()
     threading.Thread(target=reminder_watcher_loop, daemon=True).start()
     threading.Thread(target=idle_model_reaper_loop, daemon=True).start()
+    threading.Timer(2.0, prewarm_models).start()
     server = ThreadingHTTPServer(("0.0.0.0", HUD_PORT), NovaHUDHandler)
     url = f"http://127.0.0.1:{HUD_PORT}"
     print(f"NOVA Phase 11.1 HUD live at {url} (Keep this terminal open while using HUD)")

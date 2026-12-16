@@ -21,9 +21,13 @@ BLOCKED_EXEC_PATTERN = re.compile(
 _OCR_ENGINE = None
 _OCR_LAST_USED: float = 0.0
 _OCR_LOCK = threading.RLock()
+_OCR_MAX_WIDTH = 1600
 _TEMP_DIR_LOCK = threading.Lock()
 _WIN_TEMP_DIR: str | None = None
 _WSL_TEMP_DIR: str | None = None
+_START_APPS_CACHE_TTL = 300.0  # 5 minutes
+_START_APPS_CACHE_LOCK = threading.Lock()
+_START_APPS_CACHE: dict = {"ts": 0.0, "items": []}
 
 APP_ALIASES = {
     "vs code": "code",
@@ -173,10 +177,23 @@ Write-Output 'OK'
         if rc != 0 or not os.path.exists(wsl_snap_path):
             return "", f"Screen capture failed: {err[:250]}"
 
+        ocr_input: object = wsl_snap_path
+        try:
+            from PIL import Image
+            import numpy as np
+
+            with Image.open(wsl_snap_path) as im:
+                if im.width > _OCR_MAX_WIDTH:
+                    new_h = max(1, int(round(im.height * (_OCR_MAX_WIDTH / float(im.width)))))
+                    im_resized = im.convert("RGB").resize((_OCR_MAX_WIDTH, new_h), Image.Resampling.BILINEAR)
+                    ocr_input = np.array(im_resized)
+        except Exception:
+            ocr_input = wsl_snap_path
+
         with _OCR_LOCK:
             engine = _get_ocr_engine()
             try:
-                result, _ = engine(wsl_snap_path)
+                result, _ = engine(ocr_input)
             finally:
                 global _OCR_LAST_USED
                 _OCR_LAST_USED = time.time()
@@ -275,6 +292,70 @@ def _clean_app_query(raw: str) -> str:
     return s.strip()
 
 
+def _get_cached_start_apps() -> list[dict]:
+    """Fetch and cache Windows Get-StartApps + Start Menu .lnk entries for 5 minutes."""
+    now = time.time()
+    with _START_APPS_CACHE_LOCK:
+        if _START_APPS_CACHE["items"] and (now - _START_APPS_CACHE["ts"]) < _START_APPS_CACHE_TTL:
+            return _START_APPS_CACHE["items"]
+
+    ps_script = """
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($app in (Get-StartApps)) {
+        if ($app.Name -and $app.AppID) {
+            $items.Add([PSCustomObject]@{
+                source = 0
+                name = $app.Name
+                target = "shell:AppsFolder\\" + $app.AppID
+            })
+        }
+    }
+    $shortcutDirs = @(
+        "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs",
+        "$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"
+    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+
+    foreach ($dir in $shortcutDirs) {
+        $lnks = Get-ChildItem -Path $dir -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue
+        foreach ($lnk in $lnks) {
+            $items.Add([PSCustomObject]@{
+                source = 1
+                name = $lnk.BaseName
+                target = $lnk.FullName
+            })
+        }
+    }
+    $items | ConvertTo-Json -Compress
+    """
+    try:
+        rc, raw, _ = _run_ps_encoded(ps_script, timeout=8)
+        if rc != 0 or not raw:
+            return []
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        items = []
+        for entry in parsed:
+            name = str(entry.get("name") or "").strip()
+            target_val = str(entry.get("target") or "").strip()
+            if not name or not target_val or target_val.startswith(("\\\\", "//")):
+                continue
+            norm = re.sub(r"[^a-zA-Z0-9]", "", name).lower()
+            if norm:
+                items.append({
+                    "name": name,
+                    "norm": norm,
+                    "target": target_val,
+                    "source": int(entry.get("source", 1)),
+                })
+        with _START_APPS_CACHE_LOCK:
+            _START_APPS_CACHE["ts"] = time.time()
+            _START_APPS_CACHE["items"] = items
+        return items
+    except Exception:
+        return []
+
+
 def _find_installed_windows_app(query_name: str) -> tuple[str, str] | None:
     if not os.path.exists(POWERSHELL_EXE):
         return None
@@ -283,72 +364,29 @@ def _find_installed_windows_app(query_name: str) -> tuple[str, str] | None:
     if not compact_q:
         return None
 
-    safe_compact = compact_q.replace("'", "''")
+    items = _get_cached_start_apps()
+    if not items:
+        return None
 
-    ps_script = f"""
-    $qComp = '{safe_compact}'
-    $candidates = New-Object System.Collections.Generic.List[object]
+    best_key = None
+    best_item = None
+    for item in items:
+        norm = item["norm"]
+        if norm == compact_q:
+            rank = 0
+        elif norm.startswith(compact_q):
+            rank = 1
+        elif compact_q in norm:
+            rank = 2
+        else:
+            continue
+        key = (rank, item["source"], len(norm))
+        if best_key is None or key < best_key:
+            best_key = key
+            best_item = item
 
-    function Get-MatchRank([string]$norm) {{
-        if (-not $norm) {{ return 99 }}
-        if ($norm -eq $qComp) {{ return 0 }}
-        if ($norm.StartsWith($qComp)) {{ return 1 }}
-        if ($norm -like "*$qComp*") {{ return 2 }}
-        return 99
-    }}
-
-    foreach ($app in (Get-StartApps)) {{
-        $norm = ($app.Name -replace '[^a-zA-Z0-9]', '').ToLower()
-        $rank = Get-MatchRank $norm
-        if ($rank -lt 99) {{
-            $candidates.Add([PSCustomObject]@{{
-                 rank = $rank
-                 source = 0
-                 len = $norm.Length
-                 name = $app.Name
-                 target = "shell:AppsFolder\\" + $app.AppID
-            }})
-        }}
-    }}
-
-    $shortcutDirs = @(
-        "$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs",
-        "$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs"
-    ) | Where-Object {{ $_ -and (Test-Path $_) }} | Select-Object -Unique
-
-    foreach ($dir in $shortcutDirs) {{
-        $lnks = Get-ChildItem -Path $dir -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue
-        foreach ($lnk in $lnks) {{
-            $norm = ($lnk.BaseName -replace '[^a-zA-Z0-9]', '').ToLower()
-            $rank = Get-MatchRank $norm
-            if ($rank -lt 99) {{
-                $candidates.Add([PSCustomObject]@{{
-                    rank = $rank
-                    source = 1
-                    len = $norm.Length
-                    name = $lnk.BaseName
-                    target = $lnk.FullName
-                }})
-            }}
-        }}
-    }}
-
-    $best = $candidates | Sort-Object rank, source, len | Select-Object -First 1
-    if ($best) {{
-        @{{ name = $best.name; target = $best.target }} | ConvertTo-Json -Compress
-        exit 0
-    }}
-    """
-    try:
-        rc, raw, _ = _run_ps_encoded(ps_script, timeout=8)
-        if rc != 0 or not raw:
-            return None
-        info = json.loads(raw)
-        target_val = str(info.get("target") or "").strip()
-        if target_val and not target_val.startswith(("\\\\", "//")):
-            return target_val, f"PC App ({info['name']})"
-    except Exception:
-        pass
+    if best_item:
+        return best_item["target"], f"PC App ({best_item['name']})"
     return None
 
 
