@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -I \"C:/Users/avsqu/AppData/Local/Temp/claude/s/888566996485/scratchpad/patch_hud.py\")",
+      "Bash(python -m py_compile nova_hud.py)"
+    ]
+  }
+}

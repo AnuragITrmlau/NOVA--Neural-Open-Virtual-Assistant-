@@ -287,6 +287,51 @@ def control_windows_system(action: str) -> str:
     return "Unknown system control action."
 
 
+def register_windows_alarm(task_name: str, trigger_dt: datetime, message: str) -> str:
+    """Register a Windows Scheduled Task that fires an audible balloon alert at trigger_dt."""
+    if not os.path.exists(POWERSHELL_EXE):
+        return "Windows PowerShell bridge unavailable — alarm stored in NOVA reminders only."
+    safe_name = re.sub(r"[^a-zA-Z0-9]", "_", task_name)[:40]
+    task_full_name = f"NOVA_Alarm_{safe_name}"
+    dt_str = trigger_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    # Encode the alarm action PS separately to avoid nested-quote hell
+    msg_b64 = base64.b64encode(message.encode("utf-8")).decode("ascii")
+    alarm_ps = (
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "Add-Type -AssemblyName System.Drawing; "
+        "[console]::Beep(880,400); [console]::Beep(1100,400); "
+        "$n = New-Object System.Windows.Forms.NotifyIcon; "
+        "$n.Icon = [System.Drawing.SystemIcons]::Exclamation; "
+        "$n.Visible = $true; "
+        f"$m = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{msg_b64}')); "
+        "$n.ShowBalloonTip(10000, 'N.O.V.A. Alarm', $m, [System.Windows.Forms.ToolTipIcon]::Warning); "
+        "Start-Sleep -Seconds 10; $n.Dispose()"
+    )
+    alarm_enc = base64.b64encode(alarm_ps.encode("utf-16le")).decode("ascii")
+    ps_cmd = (
+        "$ErrorActionPreference = 'SilentlyContinue'; "
+        f"$name = {json.dumps(task_full_name)}; "
+        f"$trigger = New-ScheduledTaskTrigger -Once -At '{dt_str}'; "
+        "$exe = \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\"; "
+        f"$arg = '-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {alarm_enc}'; "
+        "$action = New-ScheduledTaskAction -Execute $exe -Argument $arg; "
+        "$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -DeleteExpiredTaskAfter (New-TimeSpan -Hours 1); "
+        "Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $settings -Force -RunLevel Limited | Out-Null; "
+        "Write-Output 'OK'"
+    )
+    encoded = base64.b64encode(ps_cmd.encode("utf-16le")).decode("ascii")
+    try:
+        result = subprocess.run(
+            [POWERSHELL_EXE, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True, text=True, timeout=15,
+        )
+        if "OK" in result.stdout or result.returncode == 0:
+            return f"Windows Scheduled Task registered for {trigger_dt.strftime('%I:%M %p, %a %b %d')}."
+        return f"Alarm stored in NOVA; Windows Task note: {(result.stderr or '').strip()[:120]}"
+    except Exception as exc:
+        return f"Alarm stored in NOVA; Windows Task skipped: {exc}"
+
+
 def _clean_app_query(raw: str) -> str:
     s = raw.strip().strip('"').strip("'").rstrip(".!?,;:")
     return s.strip()
