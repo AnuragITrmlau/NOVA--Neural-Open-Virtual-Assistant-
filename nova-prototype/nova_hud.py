@@ -35,6 +35,7 @@ from win_bridge import (
     get_windows_clipboard,
     capture_screen_ocr,
     control_windows_system,
+    register_windows_alarm,
     resolve_windows_launch_target,
     launch_resolved_target,
     launch_on_windows,
@@ -148,7 +149,8 @@ def save_memorized_fact(fact: str):
 
 _LLM_ROUTER_HINT_RE = re.compile(
     r"(?:\.(?:py|js)\b|\b(?:screen|display|battery|wifi|wi-fi|volume|mute|unmute|"
-    r"screenshot|open|launch|start|khol\w*|chalu|clipboard|remind\w*|file|pdf|docx|folder)\b)",
+    r"screenshot|open|launch|start|khol\w*|chalu|clipboard|remind\w*|alarm|timer|schedule|"
+    r"file|pdf|docx|folder)\b)",
     re.IGNORECASE,
 )
 
@@ -261,6 +263,56 @@ def _unit_to_seconds(amount: int, unit: str) -> int:
     if u.startswith("day"):
         return amount * 86400
     return amount * 60
+
+
+def parse_alarm_time_spec(cmd: str) -> dict | None:
+    """
+    Parse absolute-time alarm/wake-up commands.
+    Returns {"epoch": float, "label": str, "task": str, "dt": datetime} or None.
+    Handles: "set alarm at 4:20 pm", "schedule an alarm for 7 am tomorrow",
+             "wake me up at 7:30 am", "alarm at 9 pm today".
+    """
+    s = cmd.strip()
+    # Must match an alarm/wake keyword
+    alarm_m = re.match(
+        r"^(?:(?:please|can\s+you|could\s+you|nova)\s+)?"
+        r"(?:(?:schedule|set|create|add)\s+(?:an?\s+)?)?"
+        r"(?:alarm|alert|wake(?:\s+me)?(?:\s+up)?)"
+        r"(?:\s+(?:for|at))?\s+(.+)$",
+        s, re.IGNORECASE,
+    )
+    if not alarm_m:
+        return None
+    rest = alarm_m.group(1).strip()
+    # Optional task after "to"/"for"/"that"
+    task_m = re.search(r"\s+(?:to|for|that)\s+(.+)$", rest, re.IGNORECASE)
+    task = task_m.group(1).strip() if task_m else "Alarm"
+    time_str = rest[:task_m.start()].strip() if task_m else rest
+    # Day modifier
+    is_tomorrow = bool(re.search(r"\btomorrow\b", time_str, re.IGNORECASE))
+    # Parse HH[:MM] am/pm
+    time_m = re.search(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)", time_str, re.IGNORECASE)
+    if not time_m:
+        return None
+    hour = int(time_m.group(1))
+    minute = int(time_m.group(2) or 0)
+    meridiem = time_m.group(3).lower()
+    if meridiem == "pm" and hour != 12:
+        hour += 12
+    elif meridiem == "am" and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    now = datetime.now()
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if is_tomorrow:
+        target += timedelta(days=1)
+    elif target <= now:
+        target += timedelta(days=1)
+    if target <= now:
+        return None
+    label = target.strftime("%I:%M %p, %a %b %d")
+    return {"epoch": target.timestamp(), "label": label, "task": task, "dt": target}
 
 
 def parse_reminder_spec(cmd: str) -> dict | None:
@@ -593,7 +645,11 @@ def parse_screen_ocr_command(cmd: str) -> str | None:
         r"\b(?:look|see|read|scan|check|analyze|explain|summarize|summary|describe|tell|transcribe|fix|what|whats|kya|dekho|dekh|padho|batao)\b",
         low,
     ):
-        return f"Examine the extracted screen text and answer the user's request clearly: {cmd}"
+        return (
+            "Examine the extracted screen OCR text and answer in crisp bullet points. "
+            "List exact visible window titles, browser tabs, key on-screen text/values, and any errors or warnings verbatim "
+            f"(never invent unseen UI elements). User request: {cmd}"
+        )
     return None
 
 
@@ -648,6 +704,11 @@ def _parse_deterministic_clause(clause: str) -> dict | None:
         return {"kind": "health"}
     if low in ("reminders", "show reminders", "my reminders"):
         return {"kind": "list_reminders"}
+
+    alarm_spec = parse_alarm_time_spec(c)
+    if alarm_spec:
+        return {"kind": "alarm", "epoch": alarm_spec["epoch"], "label": alarm_spec["label"],
+                "task": alarm_spec["task"], "dt": alarm_spec["dt"]}
 
     rem_spec = parse_reminder_spec(c)
     if rem_spec:
@@ -885,16 +946,26 @@ def wav_bytes_to_float32(wav_bytes: bytes) -> np.ndarray:
         return audio_int16.astype(np.float32) / 32768.0
 
 
+_ACTION_VERB_GUARD_RE = re.compile(
+    r"^(?:set|schedule|create|add|open|close|launch|start|stop|kill|turn|check|remind|"
+    r"alarm|timer|mute|unmute|volume|take|capture|read|show|organize|files|look|scan|"
+    r"wake\s+me|tell\s+me\s+(?:battery|wifi|wifi\s+status))\b",
+    re.IGNORECASE,
+)
+
+
 def needs_live_search(query: str) -> bool:
     q = query.lower().strip()
     if len(q.split()) < 2:
         return False
+    if _ACTION_VERB_GUARD_RE.match(q):
+        return False  # imperative OS command → never route to web search
     code_hints = ("write a python", "write code", "fix this error", "traceback", "script for", "function to")
     if any(c in q for c in code_hints):
         return False
     triggers = (
-        "who is", "what is", "kon hai", "kaun hai", "latest", "news", "current", "today",
-        "price of", "weather", "score", "release date", "2025", "2026",
+        "who is", "what is", "kon hai", "kaun hai", "latest news", "current price",
+        "price of", "weather in", "cricket score", "release date", "2025", "2026",
         "update on", "tell me about", "ke baare mein", "kya hai", "doing now", "more information"
     )
     return any(t in q for t in triggers)
@@ -904,159 +975,484 @@ HUD_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>NOVA — Neural Open Virtual Assistant</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>N.O.V.A. &#8212; AGENT OS</title>
+<script src="/static/vendor/gsap.min.js"></script>
+<script src="/static/vendor/lucide.min.js"></script>
 <style>
   :root {
-    --bg: #F8F8FA;
-    --surface: #FFFFFF;
-    --subtle: #F1F2F6;
-    --border: #E2E4EC;
-    --ink: #111827;
-    --muted: #4B5563;
-    --primary: #4338CA;
-    --primary-hover: #3730A3;
-    --emerald: #15803D;
-    --crimson: #B91C1C;
+    --bg:        #080B0E;
+    --panel:     #0D1319;
+    --panel-hi:  #111820;
+    --border:    #1C2733;
+    --border-hi: #2A3A4D;
+    --cyan:      #38BDF8;
+    --amber:     #F59E0B;
+    --ok:        #10B981;
+    --ok-ink:    #052218;
+    --danger:    #FB7185;
+    --danger-bg: rgba(244,63,94,0.12);
+    --danger-b:  rgba(251,113,133,0.36);
+    --ink:       #E2E8F0;
+    --ink2:      #94A3B8;
+    --ink3:      #64748B;
+    --mono:      "JetBrains Mono","Cascadia Code",Consolas,monospace;
+    --ease:      cubic-bezier(0.22,1,0.36,1);
+    --fast:      140ms;
+    --med:       220ms;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  *,*::before,*::after { box-sizing:border-box; margin:0; padding:0; }
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--ink);
-    padding: 16px;
-    height: 100vh;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+    font-family:"Segoe UI",system-ui,sans-serif;
+    background:var(--bg); color:var(--ink);
+    height:100vh; overflow:hidden;
+    display:flex; flex-direction:column; gap:6px; padding:8px 10px;
+    -webkit-font-smoothing:antialiased;
   }
-  .header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
-  .subtitle { font-size: 12px; color: var(--muted); }
-  .header-controls { display: flex; gap: 6px; align-items: center; }
-  .toggle-btn, .lang-select {
-    background: var(--subtle); color: var(--ink); border: 1px solid var(--border);
-    border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
-    outline: none;
+  body::before {
+    content:''; position:fixed; inset:0; pointer-events:none; z-index:0;
+    background:
+      radial-gradient(ellipse 60% 40% at 10% 0%,rgba(56,189,248,0.055),transparent 55%),
+      radial-gradient(ellipse 50% 35% at 90% 5%,rgba(99,102,241,0.045),transparent 50%);
   }
-  .toggle-btn.active {
-    background: #EEF2FF; border-color: var(--primary); color: var(--primary);
+  button,input,select { font-family:inherit; }
+  button:focus-visible,input:focus-visible,select:focus-visible { outline:2px solid var(--cyan); outline-offset:2px; }
+
+  /* NAV BAR */
+  .nav-bar {
+    display:flex; align-items:center; gap:8px;
+    padding:6px 12px; flex-shrink:0;
+    background:var(--panel); border:1px solid var(--border); border-radius:2px;
+    position:relative; z-index:1;
   }
-  .cmd-row { display: flex; gap: 8px; align-items: center; }
-  input[type="text"] {
-    flex: 1; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 8px; padding: 10px 12px; font-size: 14px; color: var(--ink); outline: none;
+  .nav-bar::before { content:''; position:absolute; top:3px; left:3px; width:8px; height:8px;
+    border-top:1px solid var(--cyan); border-left:1px solid var(--cyan); pointer-events:none; }
+  .nav-bar::after  { content:''; position:absolute; bottom:3px; right:3px; width:8px; height:8px;
+    border-bottom:1px solid var(--cyan); border-right:1px solid var(--cyan); pointer-events:none; }
+  .nav-brand { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+  .status-dot { width:6px; height:6px; border-radius:50%; background:var(--ok);
+    box-shadow:0 0 6px var(--ok); animation:dotPulse 2.5s ease-in-out infinite; }
+  @keyframes dotPulse { 0%,100%{opacity:1;} 50%{opacity:0.5;} }
+  .brand-name { font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:0.16em; color:var(--cyan); text-transform:uppercase; }
+  .nav-tabs { display:flex; gap:2px; flex:1; justify-content:center; }
+  .nav-tab {
+    font-family:var(--mono); font-size:10px; font-weight:600; letter-spacing:0.14em;
+    color:var(--ink3); background:transparent; border:1px solid transparent;
+    padding:4px 12px; border-radius:2px; cursor:pointer; text-transform:uppercase;
+    transition:color var(--fast) var(--ease),border-color var(--fast) var(--ease),background var(--fast) var(--ease);
   }
-  input[type="text"]:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(67,56,202,0.12); }
+  .nav-tab:hover { color:var(--ink2); border-color:var(--border); }
+  .nav-tab.active { color:var(--cyan); border-color:rgba(56,189,248,0.4); background:rgba(56,189,248,0.07); }
+  .nav-right { display:flex; align-items:center; gap:5px; flex-shrink:0; }
+  #statusLbl {
+    font-family:var(--mono); font-size:10px; font-weight:600; letter-spacing:0.08em;
+    color:var(--ok); padding:3px 8px; border:1px solid rgba(16,185,129,0.35); border-radius:2px;
+    background:rgba(16,185,129,0.09); white-space:nowrap;
+  }
+  .ctrl-btn {
+    font-family:var(--mono); font-size:10px; font-weight:600; letter-spacing:0.06em;
+    color:var(--ink2); background:transparent; border:1px solid var(--border); border-radius:2px;
+    padding:4px 8px; cursor:pointer; white-space:nowrap;
+    transition:color var(--fast) var(--ease),border-color var(--fast) var(--ease);
+  }
+  .ctrl-btn:hover { color:var(--ink); border-color:var(--border-hi); }
+  .ctrl-btn:active { transform:translateY(1px); }
+  .ctrl-btn.active { color:var(--cyan); border-color:rgba(56,189,248,0.45); background:rgba(56,189,248,0.08); }
+  .lang-select {
+    font-family:var(--mono); font-size:10px; font-weight:600;
+    color:var(--ink2); background:var(--panel); border:1px solid var(--border); border-radius:2px;
+    padding:4px 6px; cursor:pointer; outline:none;
+  }
+  .lang-select option { background:#0A1420; color:var(--ink); }
+  .lang-select:hover { border-color:var(--border-hi); }
+  .nav-clock {
+    font-family:var(--mono); font-size:10px; color:var(--ink3);
+    letter-spacing:0.06em; font-variant-numeric:tabular-nums; white-space:nowrap; padding-left:4px;
+  }
+
+  /* 3-COLUMN MISSION GRID */
+  .mission-grid {
+    flex:1; min-height:0; display:grid;
+    grid-template-columns:270px 1fr 280px; gap:6px;
+    position:relative; z-index:1;
+  }
+  .panel {
+    background:var(--panel); border:1px solid var(--border); border-radius:2px;
+    display:flex; flex-direction:column; overflow:hidden; position:relative;
+  }
+  .panel::before { content:''; position:absolute; top:3px; left:3px; width:8px; height:8px;
+    border-top:1px solid var(--cyan); border-left:1px solid var(--cyan); pointer-events:none; z-index:2; }
+  .panel::after  { content:''; position:absolute; bottom:3px; right:3px; width:8px; height:8px;
+    border-bottom:1px solid var(--cyan); border-right:1px solid var(--cyan); pointer-events:none; z-index:2; }
+  .section-label {
+    font-family:var(--mono); font-size:10px; font-weight:700; letter-spacing:0.14em;
+    color:var(--ink3); text-transform:uppercase; padding:7px 10px 6px; border-bottom:1px solid var(--border); flex-shrink:0;
+  }
+
+  /* LEFT WING */
+  .telem-block { padding:8px 10px; display:flex; flex-direction:column; gap:5px; border-bottom:1px solid var(--border); }
+  .telem-row { display:flex; align-items:center; gap:7px; }
+  .telem-label { font-family:var(--mono); font-size:10px; font-weight:600; letter-spacing:0.1em;
+    color:var(--ink3); text-transform:uppercase; width:72px; flex-shrink:0; }
+  .seg-bar { flex:1; height:4px; background:var(--panel-hi); border:1px solid var(--border); border-radius:1px; overflow:hidden; }
+  .seg-fill { height:100%; background:var(--cyan); border-radius:1px; }
+  .telem-status { width:5px; height:5px; border-radius:50%; background:var(--ok); flex-shrink:0; box-shadow:0 0 4px var(--ok); }
+  .directive-block { padding:7px 10px; display:flex; flex-direction:column; gap:4px; flex:1; overflow-y:auto; min-height:0; }
+  .directive-block::-webkit-scrollbar { width:4px; }
+  .directive-block::-webkit-scrollbar-thumb { background:rgba(56,189,248,0.2); border-radius:1px; }
+  .dir-row {
+    display:flex; align-items:center; gap:8px; padding:6px 8px;
+    background:var(--panel-hi); border:1px solid var(--border); border-radius:2px; cursor:pointer;
+    transition:border-color var(--fast) var(--ease),background var(--fast) var(--ease);
+  }
+  .dir-row:hover { border-color:var(--border-hi); background:rgba(56,189,248,0.05); }
+  .dir-row:active { transform:translateY(1px); }
+  .dir-icon { color:var(--cyan); flex-shrink:0; }
+  .dir-info { min-width:0; }
+  .dir-name { font-size:10px; font-weight:700; letter-spacing:0.06em; color:var(--ink2); text-transform:uppercase; }
+  .dir-cmd { font-family:var(--mono); font-size:10px; color:var(--ink); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .diag-row { padding:7px 10px; display:flex; flex-direction:column; gap:4px; border-top:1px solid var(--border); flex-shrink:0; }
+  .diag-btn {
+    font-family:var(--mono); font-size:10px; font-weight:600; letter-spacing:0.08em;
+    color:var(--ink2); background:transparent; border:1px solid var(--border); border-radius:2px;
+    padding:5px 8px; cursor:pointer; width:100%; text-align:left; display:flex; align-items:center; gap:6px;
+    transition:color var(--fast) var(--ease),border-color var(--fast) var(--ease);
+  }
+  .diag-btn:hover { color:var(--cyan); border-color:rgba(56,189,248,0.4); }
+  .diag-btn:active { transform:translateY(1px); }
+
+  /* CENTER STAGE */
+  #centerStage { padding:0; }
+  .greeting-bar { display:flex; align-items:center; justify-content:space-between; padding:7px 12px; border-bottom:1px solid var(--border); flex-shrink:0; }
+  .greeting-title { font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:0.12em; color:var(--cyan); text-transform:uppercase; }
+  .greeting-sub   { font-family:var(--mono); font-size:10px; color:var(--ink3); letter-spacing:0.08em; }
+
+  /* Precision Concentric Radar Core */
+  .radar-wrap { position:relative; width:280px; height:280px; flex-shrink:0; align-self:center; margin:10px auto 6px; }
+  #radarSvg { position:absolute; top:0; left:0; width:100%; height:100%; }
+  #radarSweep { animation:radarSpin 5s linear infinite; transform-origin:140px 140px; }
+  @keyframes radarSpin { from{transform:rotate(0deg);} to{transform:rotate(360deg);} }
+  #waveCanvas { position:absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; }
+  #orbiterStage { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); pointer-events:none; will-change:transform; }
+  #orbiterImg {
+    width:110px; height:110px; display:block;
+    mask-image:radial-gradient(circle, #000 48%, rgba(0,0,0,0.5) 58%, transparent 70%);
+    -webkit-mask-image:radial-gradient(circle, #000 48%, rgba(0,0,0,0.5) 58%, transparent 70%);
+    mix-blend-mode:lighten; will-change:filter;
+    animation:orbSpin 28s linear infinite, orbBreathe 4.5s ease-in-out infinite;
+  }
+  @keyframes orbBreathe { 0%,100%{scale:1;} 50%{scale:1.045;} }
+  #canvasFallback { display:none; position:absolute; inset:0; align-items:center; justify-content:center; color:var(--ink3); font-size:12px; z-index:3; }
+
+  .chat-label {
+    font-family:var(--mono); font-size:10px; font-weight:700; letter-spacing:0.14em; color:var(--ink3);
+    text-transform:uppercase; padding:5px 12px 4px; border-top:1px solid var(--border); border-bottom:1px solid var(--border); flex-shrink:0;
+  }
+  #chatStream { flex:1; min-height:0; overflow-y:auto; padding:8px 12px; display:flex; flex-direction:column; gap:6px; font-size:12.5px; line-height:1.6; color:var(--ink); font-variant-numeric:tabular-nums; }
+  #chatStream::-webkit-scrollbar { width:5px; }
+  #chatStream::-webkit-scrollbar-track { background:transparent; }
+  #chatStream::-webkit-scrollbar-thumb { background:rgba(56,189,248,0.18); border-radius:1px; }
+  .msg-card { background:var(--panel-hi); border:1px solid var(--border); border-radius:2px; padding:7px 9px; }
+  .msg-badge { font-family:var(--mono); font-size:10px; font-weight:700; letter-spacing:0.08em; margin-bottom:3px; display:flex; align-items:center; justify-content:space-between; }
+  .msg-badge.user { color:var(--cyan); }
+  .msg-badge.nova { color:var(--amber); }
+  .msg-ts { font-size:10px; color:var(--ink3); font-weight:400; }
+  .msg-body { font-size:12.5px; line-height:1.6; white-space:pre-wrap; word-wrap:break-word; }
+  .msg-body code { background:rgba(56,189,248,0.09); border:1px solid rgba(56,189,248,0.2); padding:1px 5px; font-family:var(--mono); font-size:12px; color:var(--cyan); border-radius:2px; }
+  .msg-body strong { color:var(--ink); font-weight:700; }
+  .code-block { background:rgba(5,8,14,0.95); border:1px solid rgba(56,189,248,0.2); overflow:hidden; margin:5px 0; border-radius:2px; }
+  .code-block-header { display:flex; justify-content:flex-end; padding:3px 7px; border-bottom:1px solid var(--border); background:rgba(56,189,248,0.04); }
+  .code-copy-btn { font-size:10px; font-weight:600; color:var(--ink2); background:none; border:none; cursor:pointer; padding:2px 5px; font-family:var(--mono); }
+  .code-copy-btn:hover { color:var(--cyan); }
+  .code-block pre { padding:9px 11px; overflow-x:auto; font-family:var(--mono); font-size:11.5px; line-height:1.52; color:var(--ink); margin:0; }
+  .stream-cursor { display:inline-block; width:7px; height:12px; background:var(--cyan); animation:cBlink 0.9s step-end infinite; vertical-align:text-bottom; margin-left:1px; }
+  @keyframes cBlink { 0%,100%{opacity:1;} 50%{opacity:0;} }
+
+  /* RIGHT WING */
+  .proto-matrix { padding:8px 10px; display:flex; flex-direction:column; gap:4px; border-bottom:1px solid var(--border); }
+  .proto-row { display:flex; align-items:center; gap:8px; padding:5px 8px; background:var(--panel-hi); border:1px solid var(--border); border-radius:2px; }
+  .proto-dot { width:5px; height:5px; border-radius:50%; flex-shrink:0; }
+  .proto-dot.ok   { background:var(--ok);    box-shadow:0 0 4px var(--ok); }
+  .proto-dot.warn { background:var(--amber); box-shadow:0 0 4px var(--amber); }
+  .proto-dot.off  { background:var(--ink3); }
+  .proto-name   { font-family:var(--mono); font-size:10px; font-weight:600; letter-spacing:0.08em; color:var(--ink2); text-transform:uppercase; flex:1; }
+  .proto-status { font-family:var(--mono); font-size:10px; font-weight:700; letter-spacing:0.06em; }
+  .proto-status.ok   { color:var(--ok); }
+  .proto-status.warn { color:var(--amber); }
+  .proto-status.off  { color:var(--ink3); }
+  .activity-block { flex:1; overflow-y:auto; padding:7px 10px; display:flex; flex-direction:column; gap:3px; min-height:0; }
+  .activity-block::-webkit-scrollbar { width:4px; }
+  .activity-block::-webkit-scrollbar-thumb { background:rgba(56,189,248,0.2); border-radius:1px; }
+  .act-row { font-family:var(--mono); font-size:10px; color:var(--ink3); padding:3px 0; border-bottom:1px solid rgba(28,39,51,0.6); display:flex; gap:6px; }
+  .act-ts  { color:var(--ink3); flex-shrink:0; }
+  .act-msg { color:var(--ink2); }
+
+  /* COMMAND DECK */
+  .cmd-deck { display:flex; flex-direction:column; gap:5px; flex-shrink:0; position:relative; z-index:1; }
+  #safetyGate {
+    display:none; background:var(--danger-bg); border:1px solid var(--danger-b); border-radius:2px;
+    padding:7px 12px; align-items:center; justify-content:space-between; gap:10px; animation:gReveal var(--med) var(--ease);
+  }
+  #safetyGate.active { display:flex; }
+  @keyframes gReveal { from{opacity:0;transform:translateY(-4px);} to{opacity:1;transform:translateY(0);} }
+  .safety-text { color:var(--ink); font-size:12px; font-weight:600; line-height:1.4; }
+  .safety-actions { display:flex; gap:5px; flex-shrink:0; }
+  .btn-approve { background:var(--ok); color:var(--ok-ink); border:none; border-radius:2px; padding:5px 12px; font-size:11px; font-weight:700; cursor:pointer; }
+  .btn-approve:hover { filter:brightness(1.09); }
+  .btn-cancel { background:transparent; color:var(--ink); border:1px solid rgba(148,163,184,0.3); border-radius:2px; padding:5px 12px; font-size:11px; font-weight:600; cursor:pointer; }
+  .btn-cancel:hover { background:rgba(255,255,255,0.05); }
+  .cmd-shell {
+    display:flex; gap:5px; align-items:center; padding:5px 7px;
+    background:var(--panel); border:1px solid var(--border); border-radius:2px;
+    transition:border-color var(--fast) var(--ease);
+  }
+  .cmd-shell:focus-within { border-color:rgba(56,189,248,0.5); box-shadow:0 0 0 3px rgba(56,189,248,0.1); }
+  input[type="text"] { flex:1; background:transparent; border:none; padding:7px 9px; font-size:13px; color:var(--ink); outline:none; min-width:0; }
+  input[type="text"]::placeholder { color:var(--ink3); }
+  .meter-wrap { width:90px; height:5px; background:var(--panel-hi); border:1px solid var(--border); border-radius:1px; overflow:hidden; display:none; flex-shrink:0; }
+  .meter-wrap.active { display:block; }
+  .meter-bar { height:100%; width:0%; background:linear-gradient(90deg,var(--cyan),var(--ok)); transition:width 80ms linear; }
   .mic-btn {
-    background: var(--surface); color: var(--ink); border: 1px solid var(--border);
-    border-radius: 8px; padding: 10px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+    background:transparent; color:var(--ink); border:1px solid var(--border); border-radius:2px;
+    padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:5px;
+    font-family:var(--mono); letter-spacing:0.06em;
+    transition:color var(--fast) var(--ease),border-color var(--fast) var(--ease);
   }
-  .mic-btn.recording {
-    background: #FEF2F2; border-color: var(--crimson); color: var(--crimson);
-  }
+  .mic-btn:hover { border-color:var(--border-hi); }
+  .mic-btn:active,.run-btn:active:not(:disabled) { transform:translateY(1px); }
+  .mic-btn.recording { background:var(--danger-bg); border-color:var(--danger-b); color:var(--danger); animation:novaPulse 1.5s infinite var(--ease); }
+  @keyframes novaPulse { 0%,100%{box-shadow:0 0 0 0 rgba(251,113,133,0.35);} 50%{box-shadow:0 0 0 5px rgba(251,113,133,0);} }
   .run-btn {
-    background: var(--primary); color: #fff; border: none;
-    border-radius: 8px; padding: 10px 20px; font-size: 13px; font-weight: 600; cursor: pointer;
+    background:var(--cyan); color:#04090F; border:1px solid transparent; border-radius:2px;
+    padding:7px 16px; font-size:12px; font-weight:700; cursor:pointer; font-family:var(--mono); letter-spacing:0.08em;
+    transition:background var(--fast) var(--ease);
   }
-  .run-btn:hover { background: var(--primary-hover); }
-  .run-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-  .status-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-  .status { font-size: 12px; color: var(--muted); }
-  .meter-wrap {
-    width: 110px; height: 8px; background: var(--subtle); border: 1px solid var(--border);
-    border-radius: 4px; overflow: hidden; display: none;
-  }
-  .meter-wrap.active { display: block; }
-  .meter-bar { height: 100%; width: 0%; background: var(--emerald); transition: width 0.08s linear; }
-  .safety-gate {
-    display: none; background: #FEF2F2; border: 1px solid #FECACA;
-    border-radius: 8px; padding: 10px 12px; align-items: center; justify-content: space-between; gap: 10px;
-  }
-  .safety-gate.active { display: flex; }
-  .safety-text { color: var(--crimson); font-size: 13px; font-weight: 600; }
-  .safety-actions { display: flex; gap: 8px; }
-  .btn-approve {
-    background: var(--emerald); color: #fff; border: none;
-    border-radius: 6px; padding: 6px 14px; font-size: 12px; font-weight: 600; cursor: pointer;
-  }
-  .btn-cancel {
-    background: var(--surface); color: var(--ink); border: 1px solid var(--border);
-    border-radius: 6px; padding: 6px 14px; font-size: 12px; cursor: pointer;
-  }
-  .output {
-    flex: 1; background: var(--surface); border: 1px solid var(--border);
-    border-radius: 8px; padding: 14px; font-size: 14px; line-height: 1.65;
-    overflow-y: auto; white-space: pre-wrap; word-wrap: break-word;
-  }
+  .run-btn:hover:not(:disabled) { background:#7DD3FC; }
+  .run-btn:disabled { opacity:0.42; cursor:not-allowed; }
+  @media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation-duration:0.01ms !important; transition-duration:0.01ms !important; } }
 </style>
 </head>
 <body>
-  <div class="header">
-    <div>
-      <div class="title">NOVA · Neural Open Virtual Assistant</div>
-      <div class="subtitle">Phase 11.1 · LLM Intent Router + RapidOCR Screen Reader + System Controls</div>
+
+<!-- TOP NAV BAR -->
+<nav class="nav-bar" id="hudHeader">
+  <div class="nav-brand">
+    <span class="status-dot"></span>
+    <span class="brand-name">N.O.V.A. OS</span>
+  </div>
+  <div class="nav-tabs">
+    <button class="nav-tab active" type="button">OVERVIEW</button>
+    <button class="nav-tab" type="button">APPROVALS</button>
+    <button class="nav-tab" type="button">MISSION LOG</button>
+    <button class="nav-tab" type="button">SCHEDULES</button>
+  </div>
+  <div class="nav-right">
+    <span id="statusLbl">SYS ONLINE</span>
+    <button id="autoStopBtn" type="button" class="ctrl-btn active">Auto-Stop: ON</button>
+    <button id="ttsBtn" type="button" class="ctrl-btn active">Voice: ON</button>
+    <select id="langSelect" class="lang-select" aria-label="Reply Language">
+      <option value="auto" selected>Lang: Auto</option>
+      <option value="hinglish">Hinglish</option>
+      <option value="en">English</option>
+      <option value="hi">Hindi</option>
+    </select>
+    <button id="purgeBtn" type="button" class="ctrl-btn">Purge</button>
+    <span class="nav-clock" id="hudClock">00:00:00</span>
+  </div>
+</nav>
+
+<!-- 3-COLUMN MISSION GRID -->
+<div class="mission-grid">
+
+  <!-- LEFT: Subsystem Telemetry + Tactical Directives -->
+  <aside class="panel" id="leftWing">
+    <div class="section-label">Subsystem Telemetry</div>
+    <div class="telem-block">
+      <div class="telem-row">
+        <span class="telem-label">Neural Core</span>
+        <div class="seg-bar"><div class="seg-fill" style="width:85%"></div></div>
+        <span class="telem-status"></span>
+      </div>
+      <div class="telem-row">
+        <span class="telem-label">Optic Sensor</span>
+        <div class="seg-bar"><div class="seg-fill" style="width:92%"></div></div>
+        <span class="telem-status"></span>
+      </div>
+      <div class="telem-row">
+        <span class="telem-label">Audio Array</span>
+        <div class="seg-bar"><div class="seg-fill" style="width:78%"></div></div>
+        <span class="telem-status"></span>
+      </div>
+      <div class="telem-row">
+        <span class="telem-label">Win32 Bridge</span>
+        <div class="seg-bar"><div class="seg-fill" style="width:100%"></div></div>
+        <span class="telem-status"></span>
+      </div>
     </div>
-    <div class="header-controls">
-      <button id="autoStopBtn" type="button" class="toggle-btn active">Auto-Stop: ON</button>
-      <button id="ttsBtn" type="button" class="toggle-btn active">Voice: ON</button>
-      <select id="langSelect" class="lang-select">
-        <option value="auto" selected>Lang: Auto (Mirror)</option>
-        <option value="hinglish">Lang: Hinglish</option>
-        <option value="en">Lang: English</option>
-        <option value="hi">Lang: Hindi</option>
-      </select>
+    <div class="section-label">Tactical Directives</div>
+    <div class="directive-block">
+      <div class="dir-row" onclick="triggerCmd('look at screen')">
+        <span class="dir-icon"><i data-lucide="scan-eye" width="13" height="13" stroke-width="1.8"></i></span>
+        <div class="dir-info"><div class="dir-name">Optic Scan</div><div class="dir-cmd">look at screen</div></div>
+      </div>
+      <div class="dir-row" onclick="triggerCmd('look at screen and open notepad')">
+        <span class="dir-icon"><i data-lucide="app-window" width="13" height="13" stroke-width="1.8"></i></span>
+        <div class="dir-info"><div class="dir-name">Scan + Notepad</div><div class="dir-cmd">screen &rarr; notepad</div></div>
+      </div>
+      <div class="dir-row" onclick="triggerCmd('check battery')">
+        <span class="dir-icon"><i data-lucide="battery-charging" width="13" height="13" stroke-width="1.8"></i></span>
+        <div class="dir-info"><div class="dir-name">Power Matrix</div><div class="dir-cmd">check battery</div></div>
+      </div>
+      <div class="dir-row" onclick="triggerCmd('check wifi')">
+        <span class="dir-icon"><i data-lucide="wifi" width="13" height="13" stroke-width="1.8"></i></span>
+        <div class="dir-info"><div class="dir-name">Comm Link</div><div class="dir-cmd">check wifi</div></div>
+      </div>
+      <div class="dir-row" onclick="triggerCmd('read clipboard')">
+        <span class="dir-icon"><i data-lucide="clipboard-list" width="13" height="13" stroke-width="1.8"></i></span>
+        <div class="dir-info"><div class="dir-name">Clipboard Buffer</div><div class="dir-cmd">read clipboard</div></div>
+      </div>
+      <div class="dir-row" onclick="triggerCmd('take a screenshot')">
+        <span class="dir-icon"><i data-lucide="camera" width="13" height="13" stroke-width="1.8"></i></span>
+        <div class="dir-info"><div class="dir-name">Capture HUD</div><div class="dir-cmd">screenshot</div></div>
+      </div>
     </div>
-  </div>
+    <div class="diag-row">
+      <button class="diag-btn" onclick="triggerCmd('system status')"><i data-lucide="activity" width="11" height="11" stroke-width="1.8"></i> SYS HEALTH</button>
+      <button class="diag-btn" onclick="triggerCmd('reminders')"><i data-lucide="bell" width="11" height="11" stroke-width="1.8"></i> REMINDERS</button>
+      <button class="diag-btn" onclick="triggerCmd('memory')"><i data-lucide="database" width="11" height="11" stroke-width="1.8"></i> MEMORY BANK</button>
+    </div>
+  </aside>
 
-  <div class="cmd-row">
-    <input id="cmdInput" type="text" placeholder="Ask naturally: 'what is on my screen?', 'check battery', 'open notepad', 'read clipboard'" autofocus />
-    <button id="micBtn" type="button" class="mic-btn">Mic</button>
-    <button id="runBtn" type="button" class="run-btn">Run</button>
-  </div>
+  <!-- CENTER: Radar Core + Chat -->
+  <main class="panel" id="centerStage">
+    <div class="greeting-bar">
+      <span class="greeting-title">Tactical Mission Control</span>
+      <span class="greeting-sub" id="greetSub">OPERATOR ONLINE</span>
+    </div>
+    <div class="radar-wrap">
+      <svg id="radarSvg" viewBox="0 0 280 280" width="280" height="280" aria-hidden="true">
+        <defs>
+          <radialGradient id="sweepGrad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.5"/>
+            <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+          </radialGradient>
+          <clipPath id="radarClip"><circle cx="140" cy="140" r="128"/></clipPath>
+        </defs>
+        <circle class="radar-ring" cx="140" cy="140" r="126" stroke="#1C2733" stroke-width="1" fill="none"/>
+        <circle class="radar-ring" cx="140" cy="140" r="98"  stroke="#1C2733" stroke-width="1" fill="none"/>
+        <circle class="radar-ring" cx="140" cy="140" r="70"  stroke="#1C2733" stroke-width="1" fill="none"/>
+        <circle class="radar-ring" cx="140" cy="140" r="42"  stroke="#1C2733" stroke-width="1" fill="none"/>
+        <g id="radarTicks" stroke="#38BDF8" stroke-width="1" opacity="0.4">
+          <line x1="140" y1="12" x2="140" y2="24"/>
+          <line x1="203" y1="31" x2="196" y2="43"/>
+          <line x1="249" y1="77" x2="237" y2="84"/>
+          <line x1="268" y1="140" x2="256" y2="140"/>
+          <line x1="249" y1="203" x2="237" y2="196"/>
+          <line x1="203" y1="249" x2="196" y2="237"/>
+          <line x1="140" y1="268" x2="140" y2="256"/>
+          <line x1="77"  y1="249" x2="84"  y2="237"/>
+          <line x1="31"  y1="203" x2="43"  y2="196"/>
+          <line x1="12"  y1="140" x2="24"  y2="140"/>
+          <line x1="31"  y1="77"  x2="43"  y2="84"/>
+          <line x1="77"  y1="31"  x2="84"  y2="43"/>
+        </g>
+        <line class="radar-cross" x1="140" y1="14"  x2="140" y2="266" stroke="#38BDF8" stroke-width="0.5" opacity="0.25"/>
+        <line class="radar-cross" x1="14"  y1="140" x2="266" y2="140" stroke="#38BDF8" stroke-width="0.5" opacity="0.25"/>
+        <line class="radar-cross" x1="50"  y1="50"  x2="230" y2="230" stroke="#38BDF8" stroke-width="0.5" opacity="0.1"/>
+        <line class="radar-cross" x1="230" y1="50"  x2="50"  y2="230" stroke="#38BDF8" stroke-width="0.5" opacity="0.1"/>
+        <g id="radarSweep" style="transform-origin:140px 140px">
+          <path d="M140,140 L266,140 A126,126 0 0,1 203,249 Z" fill="url(#sweepGrad)" clip-path="url(#radarClip)"/>
+        </g>
+        <circle id="radarPulse" cx="140" cy="140" r="42" stroke="#38BDF8" stroke-width="1" fill="none" opacity="0.4"/>
+      </svg>
+      <canvas id="waveCanvas"></canvas>
+      <div id="orbiterStage">
+        <img id="orbiterImg" src="/static/Orbiter.png" alt="NOVA Neural Core" />
+      </div>
+      <div id="canvasFallback"></div>
+    </div>
+    <div class="chat-label">Mission Log</div>
+    <div id="chatStream"></div>
+  </main>
 
-  <div class="status-row">
-    <div id="statusLbl" class="status">Ready · Phase 11.1 RapidOCR Screen Reader + Smart Intent Router</div>
-    <div id="meterWrap" class="meter-wrap"><div id="meterBar" class="meter-bar"></div></div>
-  </div>
+  <!-- RIGHT: Active Protocols + Recent Activity -->
+  <aside class="panel" id="rightWing">
+    <div class="section-label">Active Protocols</div>
+    <div class="proto-matrix">
+      <div class="proto-row">
+        <span class="proto-dot ok"></span>
+        <span class="proto-name">LLM Router</span>
+        <span class="proto-status ok">ONLINE</span>
+      </div>
+      <div class="proto-row">
+        <span class="proto-dot ok"></span>
+        <span class="proto-name">Screen OCR</span>
+        <span class="proto-status ok">ACTIVE</span>
+      </div>
+      <div class="proto-row">
+        <span class="proto-dot ok"></span>
+        <span class="proto-name">STT Engine</span>
+        <span class="proto-status ok">STANDBY</span>
+      </div>
+      <div class="proto-row">
+        <span class="proto-dot ok"></span>
+        <span class="proto-name">TTS Synth</span>
+        <span class="proto-status ok">ACTIVE</span>
+      </div>
+      <div class="proto-row">
+        <span class="proto-dot ok"></span>
+        <span class="proto-name">Win32 Bridge</span>
+        <span class="proto-status ok">LINKED</span>
+      </div>
+      <div class="proto-row">
+        <span class="proto-dot warn"></span>
+        <span class="proto-name">Safety Gate</span>
+        <span class="proto-status warn">ARMED</span>
+      </div>
+    </div>
+    <div class="section-label">Recent Activity</div>
+    <div class="activity-block" id="activityLog">
+      <div class="act-row"><span class="act-ts">--:--:--</span><span class="act-msg">System initialized</span></div>
+    </div>
+  </aside>
 
-  <div id="safetyGate" class="safety-gate">
+</div>
+
+<!-- COMMAND DECK -->
+<div class="cmd-deck" id="cmdDeck">
+  <div id="safetyGate" role="alert">
     <span id="safetyText" class="safety-text">Safety Gate: Approve action?</span>
     <div class="safety-actions">
       <button id="approveBtn" type="button" class="btn-approve">Approve</button>
       <button id="cancelBtn" type="button" class="btn-cancel">Cancel</button>
     </div>
   </div>
-
-  <div id="outputBox" class="output">NOVA Online (Phase 11.1).
-• Live Screen Reader (RapidOCR): Say or type 'what is on my screen', 'look at screen', or 'screen pe kya error hai'.
-• Natural System Controls: 'what is my battery percentage', 'check wifi', 'volume up/down/mute', 'screenshot'.
-• App & Compound Actions: 'open notepad', 'open antigravity', or 'look at screen and open notepad'.
-• Reminders & Q&A: 'remind me in 15 minutes to push code', 'read clipboard', or 'read <path.pdf / .docx / .py>'.</div>
+  <div class="cmd-shell">
+    <input id="cmdInput" type="text" placeholder="Directive: look at screen, check battery, open notepad, read clipboard" autofocus />
+    <div id="meterWrap" class="meter-wrap"><div id="meterBar" class="meter-bar"></div></div>
+    <button id="micBtn" type="button" class="mic-btn"><i data-lucide="mic" width="13" height="13" stroke-width="2"></i> MIC</button>
+    <button id="runBtn" type="button" class="run-btn">EXECUTE</button>
+  </div>
+</div>
 
 <script>
   const HUD_TOKEN = "__NOVA_HUD_TOKEN__";
-  let currentGateId = "";
-  let langMode = "auto";
-  let ttsEnabled = true;
-  let autoStopEnabled = true;
-  let pollTimer = null;
+  let currentGateId = "", langMode = "auto", ttsEnabled = true, autoStopEnabled = true, pollTimer = null, hudState = "idle";
+
+  function setHudState(s) { hudState = s; if (window._novaSceneState) window._novaSceneState(s); }
+
+  function tickClock() {
+    const n = new Date(), p = x => String(x).padStart(2,"0");
+    document.getElementById("hudClock").textContent = `${n.getFullYear()}-${p(n.getMonth()+1)}-${p(n.getDate())} // ${p(n.getHours())}:${p(n.getMinutes())}:${p(n.getSeconds())}`;
+  }
+  tickClock(); setInterval(tickClock, 1000);
 
   function novaFetch(url, options = {}) {
-    const headers = Object.assign({}, options.headers || {}, {
-      "X-Nova-Token": HUD_TOKEN
-    });
-    return fetch(url, Object.assign({}, options, { headers }));
+    return fetch(url, Object.assign({}, options, { headers: Object.assign({}, options.headers || {}, { "X-Nova-Token": HUD_TOKEN }) }));
   }
 
-  let isRecording = false;
-  let mediaRecorder = null;
-  let mediaStream = null;
-  let recordedBlobs = [];
-  let meterInterval = null;
-  let meterCtx = null;
-
   const inputEl = document.getElementById("cmdInput");
-  const outputEl = document.getElementById("outputBox");
+  const chatStream = document.getElementById("chatStream");
   const statusEl = document.getElementById("statusLbl");
   const meterWrap = document.getElementById("meterWrap");
   const meterBar = document.getElementById("meterBar");
@@ -1068,9 +1464,7 @@ HUD_HTML = r"""<!DOCTYPE html>
   const safetyGate = document.getElementById("safetyGate");
   const safetyText = document.getElementById("safetyText");
 
-  inputEl.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") sendCommand();
-  });
+  inputEl.addEventListener("keydown", e => { if (e.key === "Enter") sendCommand(); });
   runBtn.addEventListener("click", sendCommand);
   micBtn.addEventListener("click", handleMicClick);
   ttsBtn.addEventListener("click", toggleTTS);
@@ -1078,123 +1472,135 @@ HUD_HTML = r"""<!DOCTYPE html>
   langSelect.addEventListener("change", changeLang);
   document.getElementById("approveBtn").addEventListener("click", () => decideSafety(true));
   document.getElementById("cancelBtn").addEventListener("click", () => decideSafety(false));
+  document.getElementById("purgeBtn").addEventListener("click", () => { chatStream.innerHTML = ""; });
 
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.getVoices();
-    window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+  if ("speechSynthesis" in window) { window.speechSynthesis.getVoices(); window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices(); }
+
+  function renderMarkdown(text) {
+    const frag = document.createDocumentFragment();
+    const blocks = text.split(/(```[\s\S]*?```)/g);
+    for (const block of blocks) {
+      if (block.startsWith("```")) {
+        const inner = block.slice(3, -3).replace(/^[a-z]*\n/, "");
+        const wrap = document.createElement("div"); wrap.className = "code-block";
+        const hdr = document.createElement("div"); hdr.className = "code-block-header";
+        const cb = document.createElement("button"); cb.className = "code-copy-btn"; cb.textContent = "COPY";
+        cb.addEventListener("click", () => { navigator.clipboard.writeText(inner).then(() => { cb.textContent = "COPIED"; setTimeout(() => { cb.textContent = "COPY"; }, 1600); }); });
+        hdr.appendChild(cb);
+        const pre = document.createElement("pre"); pre.textContent = inner;
+        wrap.appendChild(hdr); wrap.appendChild(pre); frag.appendChild(wrap);
+      } else {
+        const p = document.createElement("div"); p.className = "msg-body";
+        p.innerHTML = block.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+          .replace(/\*\*(.+?)\*\*/g,"<strong>$1</strong>").replace(/`([^`]+)`/g,"<code>$1</code>")
+          .replace(/^\* /gm,"• ");
+        frag.appendChild(p);
+      }
+    }
+    return frag;
+  }
+
+  function appendMessage(role, text) {
+    const card = document.createElement("div"); card.className = "msg-card";
+    const badge = document.createElement("div"); badge.className = "msg-badge " + role;
+    badge.innerHTML = `<span>${role === "user" ? "[USER // DIRECTIVE]" : "[NOVA // RESPONSE]"}</span><span class="msg-ts">${new Date().toLocaleTimeString()}</span>`;
+    card.appendChild(badge);
+    const body = document.createElement("div"); body.className = "msg-body";
+    body.appendChild(renderMarkdown(text));
+    card.appendChild(body); chatStream.appendChild(card); chatStream.scrollTop = chatStream.scrollHeight;
+  }
+
+  let _streamBody = null, _streamText = "";
+
+  function beginStream(cmd) {
+    appendMessage("user", cmd);
+    _streamText = "";
+    const card = document.createElement("div"); card.className = "msg-card";
+    const badge = document.createElement("div"); badge.className = "msg-badge nova";
+    badge.innerHTML = `<span>[NOVA // RESPONSE]</span><span class="msg-ts">${new Date().toLocaleTimeString()}</span>`;
+    card.appendChild(badge);
+    _streamBody = document.createElement("div"); _streamBody.className = "msg-body";
+    const cursor = document.createElement("span"); cursor.className = "stream-cursor"; cursor.id = "streamCursor";
+    _streamBody.appendChild(cursor);
+    card.appendChild(_streamBody); chatStream.appendChild(card); chatStream.scrollTop = chatStream.scrollHeight;
+  }
+
+  function appendStream(chunk) {
+    _streamText += chunk;
+    const cursor = document.getElementById("streamCursor");
+    _streamBody.textContent = _streamText;
+    if (cursor) _streamBody.appendChild(cursor);
+    chatStream.scrollTop = chatStream.scrollHeight;
+  }
+
+  function finalizeStream() {
+    if (!_streamBody) return;
+    _streamBody.innerHTML = ""; _streamBody.appendChild(renderMarkdown(_streamText));
+    _streamBody = null; _streamText = "";
   }
 
   setInterval(async () => {
     try {
-      const r = await novaFetch("/api/alerts");
-      if (!r.ok) return;
+      const r = await novaFetch("/api/alerts"); if (!r.ok) return;
       const data = await r.json();
-      if (data.alerts && data.alerts.length) {
-        for (const msg of data.alerts) {
-          outputEl.textContent = msg + "\n\n" + outputEl.textContent;
-          statusEl.textContent = "Reminder Alert!";
-          speakText(msg);
-        }
-      }
-    } catch (e) {}
+      if (data.alerts && data.alerts.length) { for (const msg of data.alerts) { appendMessage("nova", msg); statusEl.textContent = "REMINDER ALERT!"; speakText(msg); } }
+    } catch {}
   }, 3000);
 
   window.addEventListener("DOMContentLoaded", () => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get("autolisten") === "1") {
-      window.history.replaceState({}, document.title, "/");
-      setTimeout(() => {
-        if (!isRecording) handleMicClick();
-      }, 250);
+    if (params.get("autolisten") === "1") { window.history.replaceState({}, document.title, "/"); setTimeout(() => { if (!isRecording) handleMicClick(); }, 250); }
+    if (window.lucide) lucide.createIcons();
+    if (window.gsap) {
+      gsap.set(["#hudHeader","#leftWing","#centerStage","#rightWing","#cmdDeck"], { opacity:0, y:14 });
+      gsap.to("#hudHeader",   { opacity:1, y:0, duration:0.5, ease:"power3.out", delay:0.05 });
+      gsap.to("#leftWing",    { opacity:1, y:0, duration:0.5, ease:"power3.out", delay:0.14 });
+      gsap.to("#centerStage", { opacity:1, y:0, duration:0.5, ease:"power3.out", delay:0.21 });
+      gsap.to("#rightWing",   { opacity:1, y:0, duration:0.5, ease:"power3.out", delay:0.28 });
+      gsap.to("#cmdDeck",     { opacity:1, y:0, duration:0.5, ease:"power3.out", delay:0.35 });
     }
+    initJarvisScene();
   });
+
+  function triggerCmd(cmd) { inputEl.value = cmd; sendCommand(); }
 
   function detectSpeechLang(text) {
     if (langMode === "en") return "en-US";
     if (langMode === "hi" || langMode === "hinglish") return "hi-IN";
     if (/[\u0900-\u097F]/.test(text)) return "hi-IN";
-    if (/\b(hai|hain|kya|kaun|kon|kaise|mujhe|batao|karo|nahi|haan|bhai|yaar|ke|ka|ki|mein|aur)\b/i.test(text)) {
-      return "hi-IN";
-    }
+    if (/\b(hai|hain|kya|kaun|kon|kaise|mujhe|batao|karo|nahi|haan|bhai|yaar|ke|ka|ki|mein|aur)\b/i.test(text)) return "hi-IN";
     return "en-US";
   }
 
   function speakText(text) {
     if (!ttsEnabled || !("speechSynthesis" in window)) return;
     window.speechSynthesis.cancel();
-    const clean = text
-      .replace(/[#*`]/g, "")
-      .replace(/(^|\n)\s*\d+[\.\:\)]\s*/g, "$1")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 750);
+    const clean = text.replace(/[#*`]/g,"").replace(/(^|\n)\s*\d+[\.\:\)]\s*/g,"$1").replace(/\s+/g," ").trim().slice(0,750);
     if (!clean) return;
     const utter = new SpeechSynthesisUtterance(clean);
     const targetLang = detectSpeechLang(clean);
     const voices = window.speechSynthesis.getVoices();
-    if (targetLang === "hi-IN") {
-      const hiVoice = voices.find(v => v.lang.toLowerCase().includes("hi")) ||
-                      voices.find(v => v.lang.toLowerCase().includes("en-in"));
-      if (hiVoice) utter.voice = hiVoice;
-      utter.lang = hiVoice ? hiVoice.lang : "en-IN";
-    } else {
-      const enVoice = voices.find(v => v.lang.toLowerCase().includes("en-us")) ||
-                      voices.find(v => v.lang.toLowerCase().startsWith("en"));
-      if (enVoice) utter.voice = enVoice;
-      utter.lang = "en-US";
-    }
+    if (targetLang === "hi-IN") { const v = voices.find(v => v.lang.toLowerCase().includes("hi")) || voices.find(v => v.lang.toLowerCase().includes("en-in")); if (v) utter.voice = v; utter.lang = v ? v.lang : "en-IN"; }
+    else { const v = voices.find(v => v.lang.toLowerCase().includes("en-us")) || voices.find(v => v.lang.toLowerCase().startsWith("en")); if (v) utter.voice = v; utter.lang = "en-US"; }
     utter.rate = 1.04;
+    utter.onstart = () => setHudState("speaking");
+    utter.onend   = () => setHudState("idle");
     window.speechSynthesis.speak(utter);
   }
 
-  function toggleTTS() {
-    ttsEnabled = !ttsEnabled;
-    ttsBtn.textContent = ttsEnabled ? "Voice: ON" : "Voice: OFF";
-    ttsBtn.classList.toggle("active", ttsEnabled);
-    if (!ttsEnabled && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-  }
-
-  function toggleAutoStop() {
-    autoStopEnabled = !autoStopEnabled;
-    autoStopBtn.textContent = autoStopEnabled ? "Auto-Stop: ON" : "Auto-Stop: OFF";
-    autoStopBtn.classList.toggle("active", autoStopEnabled);
-  }
-
-  async function changeLang() {
-    langMode = langSelect.value;
-    await novaFetch("/api/lang", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({lang: langMode})
-    });
-  }
+  function toggleTTS() { ttsEnabled = !ttsEnabled; ttsBtn.textContent = ttsEnabled ? "Voice: ON" : "Voice: OFF"; ttsBtn.classList.toggle("active", ttsEnabled); if (!ttsEnabled && "speechSynthesis" in window) window.speechSynthesis.cancel(); }
+  function toggleAutoStop() { autoStopEnabled = !autoStopEnabled; autoStopBtn.textContent = autoStopEnabled ? "Auto-Stop: ON" : "Auto-Stop: OFF"; autoStopBtn.classList.toggle("active", autoStopEnabled); }
+  async function changeLang() { langMode = langSelect.value; await novaFetch("/api/lang", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({lang: langMode}) }); }
 
   function encodeWAV(samples, sampleRate) {
-    const buffer = new ArrayBuffer(44 + samples.length * 2);
-    const view = new DataView(buffer);
-    const writeString = (offset, str) => {
-      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
-    };
-    writeString(0, "RIFF");
-    view.setUint32(4, 36 + samples.length * 2, true);
-    writeString(8, "WAVE");
-    writeString(12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeString(36, "data");
-    view.setUint32(40, samples.length * 2, true);
+    const buffer = new ArrayBuffer(44 + samples.length * 2), view = new DataView(buffer);
+    const ws = (offset, str) => { for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i)); };
+    ws(0,"RIFF"); view.setUint32(4, 36 + samples.length * 2, true); ws(8,"WAVE"); ws(12,"fmt ");
+    view.setUint32(16,16,true); view.setUint16(20,1,true); view.setUint16(22,1,true);
+    view.setUint32(24,sampleRate,true); view.setUint32(28,sampleRate*2,true); view.setUint16(32,2,true); view.setUint16(34,16,true);
+    ws(36,"data"); view.setUint32(40, samples.length*2, true);
     let offset = 44;
-    for (let i = 0; i < samples.length; i++, offset += 2) {
-      let s = Math.max(-1, Math.min(1, samples[i]));
-      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-    }
+    for (let i = 0; i < samples.length; i++, offset += 2) { let s = Math.max(-1, Math.min(1, samples[i])); view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true); }
     return new Blob([view], { type: "audio/wav" });
   }
 
@@ -1203,265 +1609,261 @@ HUD_HTML = r"""<!DOCTYPE html>
     const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
     const audioBuf = await decodeCtx.decodeAudioData(arrayBuf);
     const offlineCtx = new OfflineAudioContext(1, Math.ceil(audioBuf.duration * 16000), 16000);
-    const src = offlineCtx.createBufferSource();
-    src.buffer = audioBuf;
-    src.connect(offlineCtx.destination);
-    src.start(0);
-    const rendered = await offlineCtx.startRendering();
-    await decodeCtx.close();
-
+    const src = offlineCtx.createBufferSource(); src.buffer = audioBuf; src.connect(offlineCtx.destination); src.start(0);
+    const rendered = await offlineCtx.startRendering(); await decodeCtx.close();
     const samples = rendered.getChannelData(0);
     let maxAmp = 0.0001;
-    for (let i = 0; i < samples.length; i++) {
-      const a = Math.abs(samples[i]);
-      if (a > maxAmp) maxAmp = a;
-    }
-    if (maxAmp > 0.005 && maxAmp < 0.75) {
-      const gain = Math.min(4.0, 0.75 / maxAmp);
-      for (let i = 0; i < samples.length; i++) {
-        samples[i] = Math.max(-1, Math.min(1, samples[i] * gain));
-      }
-    }
+    for (let i = 0; i < samples.length; i++) { const a = Math.abs(samples[i]); if (a > maxAmp) maxAmp = a; }
+    if (maxAmp > 0.005 && maxAmp < 0.75) { const gain = Math.min(4.0, 0.75/maxAmp); for (let i = 0; i < samples.length; i++) samples[i] = Math.max(-1, Math.min(1, samples[i]*gain)); }
     return { wav: encodeWAV(samples, 16000), peak: maxAmp };
   }
 
+  let isRecording = false, mediaRecorder = null, mediaStream = null, recordedBlobs = [], meterInterval = null, meterCtx = null;
+
   async function handleMicClick() {
     if (!isRecording) {
-      statusEl.textContent = "Requesting microphone access...";
+      statusEl.textContent = "REQUESTING MIC...";
       try {
         if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          statusEl.textContent = "Mic API unavailable. Open http://127.0.0.1:7860 in Chrome.";
-          return;
-        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { statusEl.textContent = "MIC API UNAVAILABLE"; return; }
         mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        recordedBlobs = [];
-        mediaRecorder = new MediaRecorder(mediaStream);
-        mediaRecorder.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) recordedBlobs.push(e.data);
-        };
+        recordedBlobs = []; mediaRecorder = new MediaRecorder(mediaStream);
+        mediaRecorder.ondataavailable = e => { if (e.data && e.data.size > 0) recordedBlobs.push(e.data); };
         mediaRecorder.start(200);
-
         meterCtx = new (window.AudioContext || window.webkitAudioContext)();
         const src = meterCtx.createMediaStreamSource(mediaStream);
-        const analyser = meterCtx.createAnalyser();
-        analyser.fftSize = 256;
-        src.connect(analyser);
+        const analyser = meterCtx.createAnalyser(); analyser.fftSize = 256; src.connect(analyser);
         const dataArr = new Uint8Array(analyser.frequencyBinCount);
         meterWrap.classList.add("active");
-
-        let speechDetected = false;
-        let silenceStart = null;
-        const recordStart = Date.now();
-
+        let speechDetected = false, silenceStart = null; const recordStart = Date.now();
+        setHudState("listening"); window._novaAnalyser = analyser; window._novaAnalyserData = dataArr;
         meterInterval = setInterval(() => {
           analyser.getByteTimeDomainData(dataArr);
-          let maxDev = 0;
-          for (let i = 0; i < dataArr.length; i++) {
-            const dev = Math.abs(dataArr[i] - 128);
-            if (dev > maxDev) maxDev = dev;
-          }
-          const level = Math.min(100, Math.round((maxDev / 64) * 100));
-          meterBar.style.width = level + "%";
-
+          let maxDev = 0; for (let i = 0; i < dataArr.length; i++) { const d = Math.abs(dataArr[i]-128); if (d > maxDev) maxDev = d; }
+          const level = Math.min(100, Math.round((maxDev/64)*100)); meterBar.style.width = level + "%";
           if (autoStopEnabled && isRecording) {
-            if (level >= 14) {
-              speechDetected = true;
-              silenceStart = null;
-            } else if (speechDetected) {
-              if (!silenceStart) silenceStart = Date.now();
-              else if (Date.now() - silenceStart > 1550) {
-                handleMicClick();
-              }
-            } else if (Date.now() - recordStart > 9000) {
-              handleMicClick();
-            }
+            if (level >= 14) { speechDetected = true; silenceStart = null; }
+            else if (speechDetected) { if (!silenceStart) silenceStart = Date.now(); else if (Date.now()-silenceStart > 1550) handleMicClick(); }
+            else if (Date.now()-recordStart > 9000) handleMicClick();
           }
         }, 80);
-
-        isRecording = true;
-        micBtn.textContent = "Stop";
-        micBtn.classList.add("recording");
-        statusEl.textContent = autoStopEnabled
-          ? "Listening (Auto-Stop ON)... Speak once and pause."
-          : "Listening... Speak clearly, then click Stop.";
-      } catch (err) {
-        statusEl.textContent = "Mic blocked (" + err.name + ") — allow Mic for 127.0.0.1:7860 in Chrome.";
-      }
+        isRecording = true; micBtn.innerHTML = '<i data-lucide="mic-off" width="13" height="13" stroke-width="2"></i> STOP';
+        if (window.lucide) lucide.createIcons();
+        micBtn.classList.add("recording"); statusEl.textContent = autoStopEnabled ? "LISTENING (AUTO-STOP)" : "LISTENING...";
+      } catch (err) { statusEl.textContent = "MIC BLOCKED (" + err.name + ")"; setHudState("idle"); }
     } else {
       isRecording = false;
-      micBtn.textContent = "Mic";
+      micBtn.innerHTML = '<i data-lucide="mic" width="13" height="13" stroke-width="2"></i> MIC';
+      if (window.lucide) lucide.createIcons();
       micBtn.classList.remove("recording");
       if (meterInterval) { clearInterval(meterInterval); meterInterval = null; }
-      meterWrap.classList.remove("active");
-      meterBar.style.width = "0%";
-      statusEl.textContent = "Transcribing with Whisper base...";
-
-      const stopPromise = new Promise((resolve) => {
-        mediaRecorder.onstop = resolve;
-      });
-      mediaRecorder.stop();
-      await stopPromise;
-
+      meterWrap.classList.remove("active"); meterBar.style.width = "0%";
+      window._novaAnalyser = null; window._novaAnalyserData = null;
+      setHudState("thinking"); statusEl.textContent = "TRANSCRIBING...";
+      const stopPromise = new Promise(resolve => { mediaRecorder.onstop = resolve; });
+      mediaRecorder.stop(); await stopPromise;
       if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
       if (meterCtx) await meterCtx.close();
-
       try {
         const rawBlob = new Blob(recordedBlobs, { type: mediaRecorder.mimeType || "audio/webm" });
         const { wav, peak } = await blobTo16kWav(rawBlob);
-        if (peak < 0.002) {
-          statusEl.textContent = "Mic captured silence — speak closer to microphone.";
-          return;
-        }
-        const resp = await novaFetch("/api/stt", {
-          method: "POST",
-          headers: { "Content-Type": "audio/wav" },
-          body: wav
-        });
+        if (peak < 0.002) { statusEl.textContent = "SILENCE DETECTED"; setHudState("idle"); return; }
+        const resp = await novaFetch("/api/stt", { method: "POST", headers: {"Content-Type":"audio/wav"}, body: wav });
         const data = await resp.json();
-        if (data.text && data.text.trim()) {
-          inputEl.value = data.text.trim();
-          statusEl.textContent = "Heard: " + data.text.trim();
-          sendCommand();
-        } else {
-          statusEl.textContent = "Could not recognize words. Speak clearly for 2+ seconds.";
-        }
-      } catch (err) {
-        statusEl.textContent = "Audio decode/STT error: " + err;
-      }
+        if (data.text && data.text.trim()) { inputEl.value = data.text.trim(); statusEl.textContent = "HEARD: " + data.text.trim(); sendCommand(); }
+        else { statusEl.textContent = "UNRECOGNIZED — speak 2+ seconds clearly"; setHudState("idle"); }
+      } catch (err) { statusEl.textContent = "AUDIO ERROR: " + err; setHudState("idle"); }
     }
   }
 
-  function stopPolling() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  }
-
+  function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
   function startAgentPolling() {
     stopPolling();
     pollTimer = setInterval(async () => {
       try {
-        const r = await novaFetch("/api/agent_status");
-        if (!r.ok) return;
+        const r = await novaFetch("/api/agent_status"); if (!r.ok) return;
         const st = await r.json();
-        if (st.logs && st.logs.length) {
-          outputEl.textContent = st.logs.join("\n");
-          outputEl.scrollTop = outputEl.scrollHeight;
-        }
-        if (st.state === "captcha") {
-          statusEl.textContent = "CAPTCHA Detected — solve once in Chrome window...";
-        } else if (st.state === "done") {
-          statusEl.textContent = "Completed · Chrome stays open for review";
-          if (st.summary) speakText(st.summary);
-          stopPolling();
-        }
-      } catch (e) {}
+        if (st.logs && st.logs.length) { if (_streamBody) appendStream(st.logs.join("\n")); chatStream.scrollTop = chatStream.scrollHeight; }
+        if (st.state === "captcha") statusEl.textContent = "CAPTCHA DETECTED";
+        else if (st.state === "done") { statusEl.textContent = "COMPLETED"; if (st.summary) speakText(st.summary); stopPolling(); setHudState("idle"); }
+      } catch {}
     }, 800);
   }
 
   async function sendCommand() {
-    const cmd = inputEl.value.trim();
-    if (!cmd) return;
-    stopPolling();
-    inputEl.value = "";
-    currentGateId = "";
-    safetyGate.classList.remove("active");
-    outputEl.textContent = "";
-    runBtn.disabled = true;
-    statusEl.textContent = "Thinking & processing context...";
-
+    const cmd = inputEl.value.trim(); if (!cmd) return;
+    stopPolling(); inputEl.value = ""; currentGateId = "";
+    safetyGate.classList.remove("active"); runBtn.disabled = true;
+    statusEl.textContent = "PROCESSING..."; setHudState("thinking"); beginStream(cmd);
     try {
-      const resp = await novaFetch("/api/run", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({cmd})
-      });
-
+      const resp = await novaFetch("/api/run", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({cmd}) });
       const contentType = resp.headers.get("content-type") || "";
       if (!resp.ok) {
-        let errText = "Request failed (HTTP " + resp.status + ")";
-        if (contentType.includes("application/json")) {
-          const errData = await resp.json();
-          errText = errData.error || errData.text || errText;
-        }
-        outputEl.textContent = errText;
-        statusEl.textContent = "Error (" + resp.status + ")";
-        return;
+        let errText = "HTTP " + resp.status;
+        if (contentType.includes("application/json")) { const e = await resp.json(); errText = e.error || e.text || errText; }
+        finalizeStream(); appendMessage("nova", errText); statusEl.textContent = "ERROR (" + resp.status + ")"; setHudState("idle"); return;
       }
-
       if (contentType.includes("application/json")) {
-        const data = await resp.json();
+        const data = await resp.json(); finalizeStream();
         if (data.type === "safety") {
           currentGateId = data.gate_id || "";
-          if (data.text) {
-            outputEl.textContent = data.text;
-          }
-          safetyText.textContent = data.message;
-          safetyGate.classList.add("active");
-          statusEl.textContent = "Waiting for explicit user approval...";
-          speakText(data.text ? (data.text + ". " + data.message) : data.message);
-        } else {
-          outputEl.textContent = data.text || "";
-          statusEl.textContent = data.status || "Ready";
-          if (data.text) speakText(data.text);
-        }
-        runBtn.disabled = false;
-        return;
+          if (data.text) appendMessage("nova", data.text);
+          safetyText.textContent = data.message; safetyGate.classList.add("active");
+          statusEl.textContent = "AWAITING APPROVAL"; speakText(data.text ? (data.text + ". " + data.message) : data.message);
+        } else { if (data.text) appendMessage("nova", data.text); statusEl.textContent = data.status || "READY"; if (data.text) speakText(data.text); }
+        setHudState("idle"); runBtn.disabled = false; return;
       }
-
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      statusEl.textContent = "Streaming response...";
-      let fullReply = "";
+      const reader = resp.body.getReader(), decoder = new TextDecoder();
+      statusEl.textContent = "STREAMING..."; let fullReply = "";
       while (true) {
-        const {done, value} = await reader.read();
-        if (done) break;
-        const piece = decoder.decode(value, {stream: true});
-        fullReply += piece;
-        outputEl.textContent = fullReply;
-        outputEl.scrollTop = outputEl.scrollHeight;
+        const {done, value} = await reader.read(); if (done) break;
+        const piece = decoder.decode(value, {stream: true}); fullReply += piece; appendStream(piece);
       }
-      fullReply += decoder.decode();
-      outputEl.textContent = fullReply;
-      statusEl.textContent = "Ready · Memory & Context Saved";
-      speakText(fullReply);
-
+      fullReply += decoder.decode(); finalizeStream();
+      statusEl.textContent = "READY // CONTEXT SAVED"; speakText(fullReply); setHudState("idle");
       const gateResp = await novaFetch("/api/pending_gate");
-      if (gateResp.ok) {
-        const gateData = await gateResp.json();
-        if (gateData.message && gateData.gate_id) {
-          currentGateId = gateData.gate_id;
-          safetyText.textContent = gateData.message;
-          safetyGate.classList.add("active");
-          statusEl.textContent = "Waiting for explicit user approval...";
-        }
-      }
-    } catch (err) {
-      outputEl.textContent = "HUD Connection Error: " + err;
-      statusEl.textContent = "Error";
-    } finally {
-      runBtn.disabled = false;
-      inputEl.focus();
-    }
+      if (gateResp.ok) { const gd = await gateResp.json(); if (gd.message && gd.gate_id) { currentGateId = gd.gate_id; safetyText.textContent = gd.message; safetyGate.classList.add("active"); statusEl.textContent = "AWAITING APPROVAL"; } }
+    } catch (err) { finalizeStream(); appendMessage("nova", "HUD Connection Error: " + err); statusEl.textContent = "ERROR"; setHudState("idle"); }
+    finally { runBtn.disabled = false; inputEl.focus(); }
   }
 
   async function decideSafety(approved) {
-    const gateId = currentGateId;
-    currentGateId = "";
-    safetyGate.classList.remove("active");
-    statusEl.textContent = approved ? "Executing approved action..." : "Cancelled safely.";
-    const resp = await novaFetch("/api/safety", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({approved, gate_id: gateId})
-    });
+    const gateId = currentGateId; currentGateId = ""; safetyGate.classList.remove("active");
+    statusEl.textContent = approved ? "EXECUTING APPROVED ACTION..." : "CANCELLED SAFELY.";
+    const resp = await novaFetch("/api/safety", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({approved, gate_id: gateId}) });
     const data = await resp.json();
-    outputEl.textContent = data.text || data.error || "";
-    statusEl.textContent = data.status || (resp.ok ? "Ready" : "Rejected");
-    if (resp.ok && data.poll) {
-      startAgentPolling();
-    } else if (data.text) {
-      speakText(data.text);
+    if (data.text) appendMessage("nova", data.text);
+    statusEl.textContent = data.status || (resp.ok ? "READY" : "REJECTED");
+    if (resp.ok && data.poll) startAgentPolling(); else if (data.text) speakText(data.text);
+    setHudState("idle");
+  }
+
+  function initJarvisScene() {
+    const canvas = document.getElementById("waveCanvas");
+    const stage  = document.getElementById("orbiterStage");
+    const img    = document.getElementById("orbiterImg");
+    if (!canvas) return;
+
+    function resize() { const r = canvas.parentElement.getBoundingClientRect(); canvas.width = r.width; canvas.height = r.height; }
+    resize(); new ResizeObserver(resize).observe(canvas.parentElement);
+    const ctx = canvas.getContext("2d");
+
+    const C = {
+      idle:      { hex:"#38BDF8", rgb:"56,189,248",  imgHue:0,   sweepDur:"5s"  },
+      listening: { hex:"#10B981", rgb:"16,185,129",  imgHue:148, sweepDur:"2.5s"},
+      speaking:  { hex:"#00C8FF", rgb:"0,200,255",   imgHue:188, sweepDur:"4s"  },
+      thinking:  { hex:"#F59E0B", rgb:"245,158,11",  imgHue:34,  sweepDur:"0.8s"},
+    };
+
+    const particles = Array.from({length:24}, (_, i) => ({
+      angle: (i/24)*Math.PI*2 + Math.random()*0.3,
+      speed: (0.18 + Math.random()*0.14) * (Math.random()<0.5 ? 1 : -1),
+      r:     0.52 + (i%3)*0.13,
+      size:  1.4 + Math.random()*1.2,
+    }));
+
+    let state = "idle", a1 = 0, a2 = 0, curHue = 0, mouseX = 0, mouseY = 0, lastTs = 0;
+    const ripples = [];
+    let nextRipple = 0;
+
+    const sweepEl = document.getElementById("radarSweep");
+    const radarRings = document.querySelectorAll(".radar-ring");
+    const radarCross = document.querySelectorAll(".radar-cross");
+    const radarTicks = document.getElementById("radarTicks");
+    const radarPulse = document.getElementById("radarPulse");
+
+    document.addEventListener("mousemove", e => { mouseX = (e.clientX/window.innerWidth-0.5)*2; mouseY = (e.clientY/window.innerHeight-0.5)*2; });
+
+    window._novaSceneState = function(s) {
+      state = s;
+      const col = C[s] || C.idle;
+      if (sweepEl) sweepEl.style.animationDuration = col.sweepDur;
+      const dim = s === "idle" ? "#1C2733" : col.hex;
+      radarRings.forEach(el => el.setAttribute("stroke", dim));
+      if (radarTicks) radarTicks.setAttribute("stroke", col.hex);
+      if (radarPulse) radarPulse.setAttribute("stroke", col.hex);
+    };
+
+    function draw(ts) {
+      requestAnimationFrame(draw);
+      const dt = Math.min((ts - lastTs)/1000, 0.1); lastTs = ts;
+      const spd = state === "thinking" ? 3.2 : 0.55;
+      a1 += spd * dt; a2 -= spd * 0.62 * dt;
+
+      const W = canvas.width, H = canvas.height, cx = W/2, cy = H/2;
+      const col = C[state] || C.idle;
+      const baseR = Math.min(W,H) * 0.44;
+      ctx.clearRect(0, 0, W, H);
+
+      const grd = ctx.createRadialGradient(cx,cy,0,cx,cy,baseR*0.65);
+      grd.addColorStop(0,   `rgba(${col.rgb},0.10)`);
+      grd.addColorStop(0.5, `rgba(${col.rgb},0.04)`);
+      grd.addColorStop(1,   `rgba(${col.rgb},0)`);
+      ctx.fillStyle = grd; ctx.beginPath(); ctx.arc(cx,cy,baseR*0.65,0,Math.PI*2); ctx.fill();
+
+      if (state === "listening" && window._novaAnalyser && window._novaAnalyserData) {
+        window._novaAnalyser.getByteFrequencyData(window._novaAnalyserData);
+        const BARS = 64, r0 = baseR*0.75;
+        ctx.strokeStyle = col.hex; ctx.lineWidth = 2;
+        for (let b = 0; b < BARS; b++) {
+          const idx = Math.floor(b/BARS * window._novaAnalyserData.length);
+          const mag = (window._novaAnalyserData[idx] || 0) / 255;
+          const ang = (b/BARS)*Math.PI*2 - Math.PI/2;
+          const r1 = r0, r2 = r0 + mag*baseR*0.32 + 2;
+          ctx.globalAlpha = 0.55 + mag*0.45;
+          ctx.beginPath(); ctx.moveTo(cx+Math.cos(ang)*r1, cy+Math.sin(ang)*r1); ctx.lineTo(cx+Math.cos(ang)*r2, cy+Math.sin(ang)*r2); ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      if (state === "speaking" && ts > nextRipple) {
+        ripples.push({ birth:ts, maxR: baseR*1.1 });
+        nextRipple = ts + 380 + Math.random()*220;
+      }
+      for (let i = ripples.length-1; i >= 0; i--) {
+        const rp = ripples[i], age = (ts - rp.birth)/1000;
+        const rr = age * rp.maxR * 1.1;
+        if (rr > rp.maxR) { ripples.splice(i,1); continue; }
+        ctx.beginPath(); ctx.arc(cx,cy,rr,0,Math.PI*2);
+        ctx.strokeStyle = col.hex; ctx.globalAlpha = (1 - rr/rp.maxR)*0.4; ctx.lineWidth = 1.5; ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      if (state === "thinking") {
+        [baseR*0.78, baseR*0.95].forEach((r,i) => {
+          const off = (i===0 ? a1 : a2) * 1.4;
+          for (let t = 0; t < 12; t++) {
+            const ang = off + (t/12)*Math.PI*2;
+            const ix = cx+Math.cos(ang)*r, iy = cy+Math.sin(ang)*r;
+            const ox = cx+Math.cos(ang)*(r+6), oy = cy+Math.sin(ang)*(r+6);
+            ctx.strokeStyle = col.hex; ctx.globalAlpha = t%3===0 ? 0.8 : 0.3;
+            ctx.lineWidth = t%3===0 ? 2 : 1;
+            ctx.beginPath(); ctx.moveTo(ix,iy); ctx.lineTo(ox,oy); ctx.stroke();
+          }
+        });
+        ctx.globalAlpha = 1;
+      }
+
+      if (state === "idle") {
+        particles.forEach(p => {
+          p.angle += p.speed * dt;
+          const r = p.r * baseR;
+          const nx = cx + Math.cos(p.angle)*r, ny = cy + Math.sin(p.angle)*r;
+          ctx.beginPath(); ctx.arc(nx,ny,p.size,0,Math.PI*2);
+          ctx.fillStyle = col.hex; ctx.globalAlpha = 0.6 + Math.sin(p.angle*3)*0.3; ctx.fill();
+        });
+        ctx.globalAlpha = 1;
+      }
+
+      if (stage) stage.style.transform = `translate(calc(-50% + ${(mouseX*8).toFixed(1)}px), calc(-50% + ${(mouseY*8).toFixed(1)}px))`;
+      if (img) {
+        curHue += (col.imgHue - curHue) * 0.05;
+        const sat = state !== "idle" ? 1.25 : 1;
+        const brt = state !== "idle" ? 1.1  : 1;
+        img.style.filter = `hue-rotate(${curHue.toFixed(1)}deg) saturate(${sat}) brightness(${brt})`;
+      }
     }
+    requestAnimationFrame(draw);
   }
 </script>
 </body>
@@ -1582,6 +1984,43 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
             self._send_json({"state": "idle", "logs": [], "summary": ""})
+        elif parsed.path == "/static/Orbiter.png":
+            img_path = (Path(__file__).resolve().parent / "static" / "Orbiter.png").resolve()
+            if not img_path.is_file():
+                self.send_error(404); return
+            data = img_path.read_bytes()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        elif parsed.path.startswith("/static/vendor/"):
+            vendor_root = (Path(__file__).resolve().parent / "static" / "vendor").resolve()
+            rel = parsed.path[len("/static/vendor/"):]
+            try:
+                target = (vendor_root / rel).resolve()
+                if not str(target).startswith(str(vendor_root) + os.sep) and str(target) != str(vendor_root):
+                    self.send_error(403)
+                    return
+                if not target.is_file():
+                    self.send_error(404)
+                    return
+                data = target.read_bytes()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            except Exception:
+                self.send_error(500)
         else:
             self.send_error(404)
 
@@ -1802,6 +2241,20 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                         immediate_outputs.append(get_system_health_summary())
                     elif c_kind == "list_reminders":
                         immediate_outputs.append(list_active_reminders())
+                    elif c_kind == "alarm":
+                        # Store in SQLite (same reminders table, watcher fires it in-process too)
+                        with DB_LOCK, open_db(DB_PATH) as _conn:
+                            _conn.execute(
+                                "INSERT INTO reminders (task, due_epoch, due_label, fired) VALUES (?, ?, ?, 0)",
+                                (clause_item["task"], clause_item["epoch"], clause_item["label"]),
+                            )
+                            _conn.commit()
+                        win_note = register_windows_alarm(
+                            clause_item["task"], clause_item["dt"], clause_item["task"]
+                        )
+                        immediate_outputs.append(
+                            f"Alarm set for {clause_item['label']} — {clause_item['task']}\n{win_note}"
+                        )
                     elif c_kind == "reminder":
                         immediate_outputs.append(
                             create_reminder_from_seconds(clause_item["seconds"], clause_item["task"])
