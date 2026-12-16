@@ -3,10 +3,15 @@ NOVA Vision Fallback (moondream via local Ollama)
 Invoked ONLY when live DOM / AT-SPI scan finds 0 labeled interactive elements.
 """
 import base64
+import os
 import requests
 
-OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
 VISION_MODEL = "moondream"
+
+
+def _get_ollama_generate_url() -> str:
+    base = os.environ.get("NOVA_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    return f"{base}/api/generate"
 
 
 def analyze_screen_fallback(page, goal: str) -> str:
@@ -20,12 +25,13 @@ def analyze_screen_fallback(page, goal: str) -> str:
         "Describe the main visible buttons or areas on this screen and where to click in 2 short sentences."
     )
     resp = requests.post(
-        OLLAMA_GENERATE_URL,
+        _get_ollama_generate_url(),
         json={
             "model": VISION_MODEL,
             "prompt": prompt,
             "images": [b64_img],
             "stream": False,
+            "keep_alive": "1m",
             "options": {"temperature": 0.1},
         },
         timeout=90,

@@ -1,12 +1,9 @@
 @echo off
-title NOVA - Neural Open Virtual Assistant
-echo ====================================================
-echo   NOVA - Neural Open Virtual Assistant (Phase 6)
-echo   Starting WSL2 Brain, Memory, Voice and Desktop HUD
-echo ====================================================
-wsl.exe -d Ubuntu bash -c "sed -i 's/\r$//' /mnt/c/PROJECTS/NOVA/nova-prototype/start_nova.sh && chmod +x /mnt/c/PROJECTS/NOVA/nova-prototype/start_nova.sh && /mnt/c/PROJECTS/NOVA/nova-prototype/start_nova.sh"
-if %ERRORLEVEL% NEQ 0 (
-    echo.
-    echo [ERROR] NOVA stopped unexpectedly. Check logs above.
-    pause
-)
+title NOVA - Neural Open Virtual Assistant (Phase 11)
+echo ========================================================
+echo   NOVA - Neural Open Virtual Assistant
+echo   Starting Global Hotkey (Ctrl+Shift+Space) + WSL2 Brain
+echo ========================================================
+start "" /min powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\PROJECTS\NOVA\nova_hotkey.ps1"
+wsl.exe -d Ubuntu -e bash -lc "/mnt/c/PROJECTS/NOVA/nova-prototype/start_nova.sh"
+pause

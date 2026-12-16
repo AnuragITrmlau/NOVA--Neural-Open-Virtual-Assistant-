@@ -2,6 +2,8 @@
 NOVA Phase 8: Local File, Codebase, PDF & DOCX Q&A Engine
 Reads code, markdown, CSV, JSON, logs, PDFs, and Word (.docx) documents safely.
 """
+import os
+import re
 from pathlib import Path
 
 TEXT_EXTS = {
@@ -11,19 +13,35 @@ TEXT_EXTS = {
 DOC_EXTS = {".pdf", ".docx"}
 ALLOWED_EXTS = TEXT_EXTS | DOC_EXTS
 MAX_CHARS = 14000
+MAX_DOC_BYTES = 25 * 1024 * 1024  # 25 MB max for PDF/DOCX
 
 
 def normalize_to_wsl_path(raw_path: str) -> Path:
     p = raw_path.strip().strip('"').strip("'")
-    if len(p) >= 2 and p[1] == ":":
-        drive = p[0].lower()
-        rest = p[2:].replace("\\", "/").lstrip("/")
-        p = f"/mnt/{drive}/{rest}"
+    if os.name != "nt":
+        wsl_unc = re.match(r"^(?:\\\\|//)wsl(?:\.localhost|\$)[\\/][^\\/]+([\\/].*)$", p, re.IGNORECASE)
+        if wsl_unc:
+            p = wsl_unc.group(1).replace("\\", "/")
+        elif len(p) >= 2 and p[1] == ":":
+            drive = p[0].lower()
+            rest = p[2:].replace("\\", "/").lstrip("/")
+            p = f"/mnt/{drive}/{rest}"
+        elif "\\" in p:
+            p = p.replace("\\", "/")
     return Path(p).expanduser().resolve()
 
 
 def _extract_single_file(target: Path, char_limit: int = MAX_CHARS) -> tuple[str, str]:
     ext = target.suffix.lower()
+    try:
+        file_size = target.stat().st_size
+    except OSError as exc:
+        return "", f"Failed to inspect {target.name}: {exc}"
+
+    if ext in DOC_EXTS and file_size > MAX_DOC_BYTES:
+        size_mb = file_size / (1024 * 1024)
+        return "", f"Skipped '{target.name}' ({size_mb:.1f} MB exceeds 25 MB PDF/DOCX limit)."
+
     if ext == ".pdf":
         try:
             from pypdf import PdfReader
@@ -50,8 +68,22 @@ def _extract_single_file(target: Path, char_limit: int = MAX_CHARS) -> tuple[str
         try:
             import docx
             doc = docx.Document(str(target))
-            paras = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-            full_txt = "\n".join(paras)
+            blocks = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+            for table in doc.tables:
+                for row in table.rows:
+                    seen_tcs = set()
+                    cells = []
+                    for cell in row.cells:
+                        tc_id = id(cell._tc)
+                        if tc_id in seen_tcs:
+                            continue
+                        seen_tcs.add(tc_id)
+                        cell_txt = " ".join(cell.text.split())
+                        if cell_txt:
+                            cells.append(cell_txt)
+                    if cells:
+                        blocks.append(" | ".join(cells))
+            full_txt = "\n".join(blocks)
             if not full_txt.strip():
                 return "", f"No readable text found in DOCX '{target.name}'."
             truncated = full_txt[:char_limit]
@@ -63,9 +95,11 @@ def _extract_single_file(target: Path, char_limit: int = MAX_CHARS) -> tuple[str
             return "", f"Failed to read DOCX {target.name}: {exc}"
 
     try:
-        content = target.read_text(encoding="utf-8", errors="replace")
-        truncated = content[:char_limit]
-        note = f" (truncated to {char_limit} chars)" if len(content) > char_limit else ""
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            sample = fh.read(char_limit + 1)
+        was_truncated = len(sample) > char_limit
+        truncated = sample[:char_limit]
+        note = f" (truncated to {char_limit} chars)" if was_truncated else ""
         return f"FILE: {target.name}{note}\n```\n{truncated}\n```", f"Loaded {target.name}"
     except Exception as exc:
         return "", f"Failed to read {target.name}: {exc}"
