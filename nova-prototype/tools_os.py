@@ -6,7 +6,9 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
+
+from file_rag import normalize_to_wsl_path
 
 
 FILE_GROUPS: Dict[str, set] = {
@@ -22,8 +24,8 @@ PROTECTED_EXTS = {".deb", ".appimage", ".exe", ".msi"}
 
 
 def _clean_search_query(query: str) -> str:
-    """Strips Hinglish/English conversational fillers so DuckDuckGo returns crisp results."""
-    q = re.sub(r"[?!.,\"']", " ", query.strip())
+    """Strips Hinglish/English conversational fillers while preserving internal dots (e.g. Next.js, Python 3.14)."""
+    q = re.sub(r"[?!,\"']|(?<!\w)\.|(\.)(?!\w)", " ", query.strip())
     fillers = (
         r"\b(kon hai|kaun hai|kya hai|ke baare mein|batao|bata|please|tell me about|"
         r"who is|what is|explain|search for|find)\b"
@@ -34,7 +36,7 @@ def _clean_search_query(query: str) -> str:
 
 
 def inspect_folder(folder_str: str) -> str:
-    folder = Path(folder_str).expanduser().resolve()
+    folder = normalize_to_wsl_path(folder_str)
     if not folder.exists() or not folder.is_dir():
         return f"Folder not found: {folder}"
     items = sorted(folder.iterdir(), key=lambda p: p.stat().st_size if p.is_file() else 0, reverse=True)
@@ -50,14 +52,26 @@ def inspect_folder(folder_str: str) -> str:
     return "\n".join(lines)
 
 
-def organize_folder_safe(folder_str: str) -> str:
-    """Preview and safely organize files into clean subfolders with user approval."""
-    folder = Path(folder_str).expanduser().resolve()
-    if not folder.exists() or not folder.is_dir():
-        return f"Folder not found: {folder}"
+def _collision_safe_dest(dst: Path, reserved: set[Path]) -> Path:
+    """Append _1, _2, ... before file suffix if destination exists or is already planned."""
+    candidate = dst
+    counter = 1
+    while candidate.exists() or candidate in reserved:
+        candidate = dst.with_name(f"{dst.stem}_{counter}{dst.suffix}")
+        counter += 1
+    reserved.add(candidate)
+    return candidate
 
-    plan: List[tuple] = []
-    for item in folder.iterdir():
+
+def plan_folder_organization(folder_str: str) -> Tuple[Path, List[Tuple[Path, Path]], str]:
+    """Build a non-destructive move plan without blocking on stdin."""
+    folder = normalize_to_wsl_path(folder_str)
+    if not folder.exists() or not folder.is_dir():
+        return folder, [], f"Folder not found: {folder}"
+
+    plan: List[Tuple[Path, Path]] = []
+    reserved_dests: set[Path] = set()
+    for item in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
         if not item.is_file():
             continue
         ext = item.suffix.lower()
@@ -65,35 +79,58 @@ def organize_folder_safe(folder_str: str) -> str:
             continue
         for group_name, exts in FILE_GROUPS.items():
             if ext in exts:
-                plan.append((item, folder / group_name / item.name))
+                raw_dst = folder / group_name / item.name
+                safe_dst = _collision_safe_dest(raw_dst, reserved_dests)
+                plan.append((item, safe_dst))
                 break
 
     if not plan:
-        return f"Nothing to organize in {folder} (already clean or protected files only)."
+        return folder, [], f"Nothing to organize in {folder} (already clean or protected files only)."
 
-    print(f"\n[Safety Gate] NOVA plans to organize {len(plan)} file(s) in {folder}:")
+    preview_lines = [f"NOVA plans to organize {len(plan)} file(s) in {folder}:"]
     for src, dst in plan[:10]:
-        print(f"  {src.name}  ->  {dst.parent.name}/{dst.name}")
+        preview_lines.append(f"  {src.name}  ->  {dst.parent.name}/{dst.name}")
     if len(plan) > 10:
-        print(f"  ... and {len(plan) - 10} more files.")
+        preview_lines.append(f"  ... and {len(plan) - 10} more files.")
+    return folder, plan, "\n".join(preview_lines)
 
+
+def execute_folder_organization(plan: List[Tuple[Path, Path]]) -> str:
+    """Execute a previously approved move plan with collision re-verification."""
+    if not plan:
+        return "Nothing to organize."
+    moved = 0
+    reserved_now: set[Path] = set()
+    for src, dst in plan:
+        src_p = Path(src)
+        if not src_p.exists() or not src_p.is_file():
+            continue
+        final_dst = _collision_safe_dest(Path(dst), reserved_now)
+        final_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src_p), str(final_dst))
+        moved += 1
+    return f"Done! Organized {moved} file(s) cleanly with zero overwrites."
+
+
+def organize_folder_safe(folder_str: str) -> str:
+    """CLI wrapper: preview and safely organize files into clean subfolders with user approval."""
+    _, plan, preview = plan_folder_organization(folder_str)
+    if not plan:
+        return preview
+
+    print(f"\n[Safety Gate] {preview}")
     confirm = input("Approve moving these files? (y/n): ").strip().lower()
     if confirm != "y":
         return "Cancelled safely — zero files were moved."
 
-    moved = 0
-    for src, dst in plan:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dst))
-        moved += 1
-    return f"Done! Organized {moved} file(s) cleanly."
+    return execute_folder_organization(plan)
 
 
 def free_web_search(query: str, max_results: int = 5) -> str:
     """100% free live internet search using DuckDuckGo with Hinglish query cleanup."""
     clean_q = _clean_search_query(query)
     try:
-        from ddgs import DDGS # type: ignore
+        from ddgs import DDGS  # type: ignore
         with DDGS() as ddgs:
             results = list(ddgs.text(clean_q, region="in-en", max_results=max_results))
             if not results and clean_q != query.strip():
