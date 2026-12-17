@@ -6,12 +6,18 @@ import json
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime
 
-POWERSHELL_EXE = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+POWERSHELL_EXE = (
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+    if sys.platform == "win32"
+    else "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+)
 
 BLOCKED_EXEC_PATTERN = re.compile(
     r"\.(?:exe|bat|cmd|ps1|vbs|msi)(?:$|[\s\"'/\\:?#])",
@@ -93,6 +99,12 @@ def _get_local_temp_dirs() -> tuple[str, str]:
     with _TEMP_DIR_LOCK:
         if _WIN_TEMP_DIR and _WSL_TEMP_DIR:
             return _WIN_TEMP_DIR, _WSL_TEMP_DIR
+        if sys.platform == "win32":
+            win_dir = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()), "Temp")
+            os.makedirs(win_dir, exist_ok=True)
+            _WIN_TEMP_DIR = win_dir
+            _WSL_TEMP_DIR = win_dir
+            return win_dir, win_dir
         rc, out, err = _run_ps_encoded(
             "$d = Join-Path $env:LOCALAPPDATA 'Temp'; "
             "if (-not $d) { $d = [System.IO.Path]::GetTempPath() }; "
@@ -157,20 +169,24 @@ def capture_screen_ocr() -> tuple[str, str]:
         snap_name = f"nova_screen_{uuid.uuid4().hex}.png"
         win_snap_path = f"{win_temp_dir}\\{snap_name}"
         wsl_snap_path = os.path.join(wsl_temp_dir, snap_name)
-        safe_win_snap = win_snap_path.replace("'", "''")
+        snap_b64 = base64.b64encode(win_snap_path.encode("utf-8")).decode("ascii")
 
         ps_snap = f"""
 $ErrorActionPreference = 'Stop'
 {_PS_DPI_PREAMBLE}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+$outPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{snap_b64}'))
 $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
 $gfx = [System.Drawing.Graphics]::FromImage($bmp)
-$gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-$bmp.Save('{safe_win_snap}', [System.Drawing.Imaging.ImageFormat]::Png)
-$gfx.Dispose()
-$bmp.Dispose()
+try {{
+    $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+}} finally {{
+    $gfx.Dispose()
+    $bmp.Dispose()
+}}
 Write-Output 'OK'
 """
         rc, _, err = _run_ps_encoded(ps_snap, timeout=8)
@@ -467,13 +483,23 @@ def resolve_windows_launch_target(raw_target: str) -> tuple[str, str]:
 
 def launch_resolved_target(target: str, label: str) -> str:
     """Launch an already-validated and pre-resolved target without redundant Start Menu scans."""
-    if not os.path.exists(POWERSHELL_EXE):
-        return "Windows PowerShell bridge unavailable."
     if not target or label.startswith(("NOT_FOUND:", "BLOCKED:")):
         return f"Cannot launch invalid target: {label}"
-    safe_ps_arg = target.replace("'", "''")
+    if sys.platform == "win32":
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]
+            return f"Launched {label} on Windows."
+        except OSError:
+            pass
+    if not os.path.exists(POWERSHELL_EXE):
+        return "Windows PowerShell bridge unavailable."
+    target_b64 = base64.b64encode(target.encode("utf-8")).decode("ascii")
+    ps_launch = (
+        f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{target_b64}')); "
+        "Start-Process -FilePath $t"
+    )
     try:
-        encoded = base64.b64encode(f"Start-Process '{safe_ps_arg}'".encode("utf-16le")).decode("ascii")
+        encoded = base64.b64encode(ps_launch.encode("utf-16le")).decode("ascii")
         subprocess.Popen(
             [POWERSHELL_EXE, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
             stdout=subprocess.DEVNULL,

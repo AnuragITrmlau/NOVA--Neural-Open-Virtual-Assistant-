@@ -1,0 +1,19 @@
+from typing import Self, final
+
+from .link import FilterPad
+
+@final
+class Filter:
+    @property
+    def name(self) -> str: ...
+    @property
+    def description(self) -> str: ...
+    @property
+    def flags(self) -> int: ...
+    @property
+    def inputs(self) -> tuple[FilterPad, ...]: ...
+    @property
+    def outputs(self) -> tuple[FilterPad, ...]: ...
+    def __new__(cls, name: str) -> Self: ...
+
+filters_available: set[str]

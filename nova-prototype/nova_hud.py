@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -23,6 +24,7 @@ import numpy as np
 import requests
 
 from memory_brain import DB_LOCK, DB_PATH as BRAIN_DB_PATH, NovaMemoryBrain, open_db
+from core.router import execute_shell_command, get_system_health_summary, route_command
 from tools_os import (
     execute_folder_organization,
     free_web_search,
@@ -694,11 +696,38 @@ def parse_system_control_command(cmd: str) -> str | None:
     return None
 
 
+_LIVE_TIME_RE = re.compile(
+    r"^(?:(?:hey\s+nova|nova|please|can\s+you|tell\s+me)\s+)*"
+    r"(?:"
+    r"(?:what(?:'s|s|\s+is)\s+(?:the\s+)?(?:current\s+)?(?:local\s+)?(?:time|date)(?:\s+(?:now|today|right\s+now))?)"
+    r"|(?:what\s+time\s+is\s+it(?:\s+now|\s+right\s+now)?)"
+    r"|(?:what\s+day\s+is\s+(?:it|today))"
+    r"|(?:(?:current|local)\s+(?:time|date)(?:\s+now)?)"
+    r"|(?:(?:time|date)\s+(?:now|today))"
+    r"|(?:today(?:'s|s)?\s+date)"
+    r"|(?:abhi\s+(?:kya\s+)?time\s+hai|kitne\s+baje\s+hai|aaj\s+(?:kya\s+|ki\s+)?(?:date|tarikh)\s*(?:kya\s*)?hai)"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def parse_live_datetime_query(cmd: str) -> str | None:
+    low = cmd.strip().lower().rstrip(".!?")
+    if not _LIVE_TIME_RE.match(low):
+        return None
+    now = datetime.now()
+    return f"Current local date & time: {now.strftime('%A, %B %d, %Y — %I:%M:%S %p')}"
+
+
 def _parse_deterministic_clause(clause: str) -> dict | None:
     c = clause.strip()
     if not c:
         return None
     low = c.lower().rstrip(".!?")
+
+    dt_ans = parse_live_datetime_query(c)
+    if dt_ans is not None:
+        return {"kind": "datetime_now", "answer": dt_ans}
 
     if low in ("system status", "health", "check system", "ram status"):
         return {"kind": "health"}
@@ -807,18 +836,6 @@ def parse_compound_or_single_intents(cmd: str) -> list[dict] | None:
     return [single] if single is not None else None
 
 
-def get_system_health_summary() -> str:
-    try:
-        mem_out = subprocess.check_output(["free", "-h"], text=True).splitlines()
-        ram_line = mem_out[1].split() if len(mem_out) > 1 else []
-        ram_info = f"WSL2 RAM: {ram_line[2]} used / {ram_line[1]} total" if len(ram_line) >= 3 else "RAM info unavailable"
-        uptime_info = subprocess.check_output(["uptime", "-p"], text=True).strip()
-        ollama_ok = "Running" if subprocess.call(["pgrep", "-x", "ollama"], stdout=subprocess.DEVNULL) == 0 else "Stopped"
-        return f"System Health:\n• {ram_info}\n• Uptime: {uptime_info}\n• Ollama Engine: {ollama_ok}\n• Active Model: {BRAIN_MODEL}"
-    except Exception as exc:
-        return f"System check error: {exc}"
-
-
 def detect_reply_language(user_text: str, mode: str) -> str:
     if mode in ("en", "hi", "hinglish"):
         return mode
@@ -870,8 +887,15 @@ def clean_stt_transcript(text: str) -> str:
 
 
 def release_native_heap() -> bool:
-    """Force Python GC and glibc malloc_trim(0) so freed C++/ONNX/CTranslate2 arenas return to WSL2."""
+    """Force Python GC and return native heap memory on both Windows and WSL2."""
     gc.collect()
+    if sys.platform == "win32":
+        try:
+            h_proc = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
+            ctypes.windll.psapi.EmptyWorkingSet(h_proc)  # type: ignore[attr-defined]
+            return True
+        except Exception:
+            return False
     try:
         libc = ctypes.CDLL("libc.so.6")
         libc.malloc_trim(0)
@@ -1127,21 +1151,32 @@ HUD_HTML = r"""<!DOCTYPE html>
   .greeting-title { font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:0.12em; color:var(--cyan); text-transform:uppercase; }
   .greeting-sub   { font-family:var(--mono); font-size:10px; color:var(--ink3); letter-spacing:0.08em; }
 
-  /* Precision Concentric Radar Core */
+  /* Precision Concentric Radar & Procedural Arc-Reactor Core */
   .radar-wrap { position:relative; width:280px; height:280px; flex-shrink:0; align-self:center; margin:10px auto 6px; }
   #radarSvg { position:absolute; top:0; left:0; width:100%; height:100%; }
   #radarSweep { animation:radarSpin 5s linear infinite; transform-origin:140px 140px; }
+  #coreArcOuter { animation:radarSpin 18s linear infinite; transform-origin:140px 140px; }
+  #coreArcInner { animation:radarSpinRev 12s linear infinite; transform-origin:140px 140px; }
+  #coreReticle { animation:reticlePulse 3.6s ease-in-out infinite; transform-origin:140px 140px; }
   @keyframes radarSpin { from{transform:rotate(0deg);} to{transform:rotate(360deg);} }
+  @keyframes radarSpinRev { from{transform:rotate(360deg);} to{transform:rotate(0deg);} }
+  @keyframes reticlePulse { 0%,100%{transform:scale(1);opacity:0.85;} 50%{transform:scale(1.045);opacity:1;} }
   #waveCanvas { position:absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; }
-  #orbiterStage { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); pointer-events:none; will-change:transform; }
-  #orbiterImg {
-    width:110px; height:110px; display:block;
-    mask-image:radial-gradient(circle, #000 48%, rgba(0,0,0,0.5) 58%, transparent 70%);
-    -webkit-mask-image:radial-gradient(circle, #000 48%, rgba(0,0,0,0.5) 58%, transparent 70%);
-    mix-blend-mode:lighten; will-change:filter;
-    animation:orbSpin 28s linear infinite, orbBreathe 4.5s ease-in-out infinite;
+  #orbiterStage {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    pointer-events:none; will-change:transform;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    width:92px; height:92px; text-align:center;
   }
-  @keyframes orbBreathe { 0%,100%{scale:1;} 50%{scale:1.045;} }
+  #coreStateLabel {
+    font-family:var(--mono); font-size:11px; font-weight:700; letter-spacing:0.16em;
+    color:var(--cyan); text-shadow:0 0 10px rgba(56,189,248,0.45);
+    line-height:1.15; text-transform:uppercase;
+  }
+  #coreTaskTag {
+    font-family:var(--mono); font-size:8.5px; font-weight:600; letter-spacing:0.14em;
+    color:var(--ink2); margin-top:3px; text-transform:uppercase; opacity:0.85;
+  }
   #canvasFallback { display:none; position:absolute; inset:0; align-items:center; justify-content:center; color:var(--ink3); font-size:12px; z-index:3; }
 
   .chat-label {
@@ -1341,7 +1376,22 @@ HUD_HTML = r"""<!DOCTYPE html>
         <circle class="radar-ring" cx="140" cy="140" r="126" stroke="#1C2733" stroke-width="1" fill="none"/>
         <circle class="radar-ring" cx="140" cy="140" r="98"  stroke="#1C2733" stroke-width="1" fill="none"/>
         <circle class="radar-ring" cx="140" cy="140" r="70"  stroke="#1C2733" stroke-width="1" fill="none"/>
-        <circle class="radar-ring" cx="140" cy="140" r="42"  stroke="#1C2733" stroke-width="1" fill="none"/>
+        <circle class="radar-ring" cx="140" cy="140" r="46"  stroke="#1C2733" stroke-width="1" fill="none"/>
+        <g id="coreArcOuter" stroke="#38BDF8" fill="none" stroke-linecap="round">
+          <circle cx="140" cy="140" r="84" stroke-width="1.4" stroke-dasharray="48 24 16 24" opacity="0.48"/>
+          <circle cx="140" cy="140" r="112" stroke-width="1" stroke-dasharray="28 40 12 40" opacity="0.30"/>
+        </g>
+        <g id="coreArcInner" stroke="#38BDF8" fill="none" stroke-linecap="round">
+          <circle cx="140" cy="140" r="58" stroke-width="1.6" stroke-dasharray="32 18 10 18" opacity="0.62"/>
+          <circle cx="140" cy="140" r="36" stroke-width="1" stroke-dasharray="14 10" opacity="0.55"/>
+        </g>
+        <g id="coreReticle">
+          <circle cx="140" cy="140" r="40" fill="#070A10" fill-opacity="0.72" stroke="#38BDF8" stroke-width="1" stroke-opacity="0.38"/>
+          <polygon class="core-poly" points="140,94 172.5,107.5 186,140 172.5,172.5 140,186 107.5,172.5 94,140 107.5,107.5"
+                   fill="none" stroke="#38BDF8" stroke-width="0.9" stroke-opacity="0.42"/>
+          <polygon class="core-poly" points="140,104 171,122 171,158 140,176 109,158 109,122"
+                   fill="none" stroke="#38BDF8" stroke-width="0.7" stroke-opacity="0.28"/>
+        </g>
         <g id="radarTicks" stroke="#38BDF8" stroke-width="1" opacity="0.4">
           <line x1="140" y1="12" x2="140" y2="24"/>
           <line x1="203" y1="31" x2="196" y2="43"/>
@@ -1367,7 +1417,8 @@ HUD_HTML = r"""<!DOCTYPE html>
       </svg>
       <canvas id="waveCanvas"></canvas>
       <div id="orbiterStage">
-        <img id="orbiterImg" src="/static/Orbiter.png" alt="NOVA Neural Core" />
+        <div id="coreStateLabel">IDLE</div>
+        <div id="coreTaskTag">CORE // READY</div>
       </div>
       <div id="canvasFallback"></div>
     </div>
@@ -1439,7 +1490,16 @@ HUD_HTML = r"""<!DOCTYPE html>
   const HUD_TOKEN = "__NOVA_HUD_TOKEN__";
   let currentGateId = "", langMode = "auto", ttsEnabled = true, autoStopEnabled = true, pollTimer = null, hudState = "idle";
 
-  function setHudState(s) { hudState = s; if (window._novaSceneState) window._novaSceneState(s); }
+  function _inferTaskTag(cmd) {
+    const low = (cmd || "").toLowerCase();
+    if (/\b(matrix|coding|gaming|research|cyber|chill|creative|overdrive|chronos)\b/.test(low)) return "MATRIX";
+    if (/\b(code|python|js|javascript|bug|error|script|function|class|sql|html)\b/.test(low)) return "CODE";
+    if (/\b(search|find|who is|what is|latest|news|weather|price)\b/.test(low)) return "SEARCH";
+    if (/\b(screen|display|monitor|ocr|screenshot)\b/.test(low)) return "OPTIC";
+    if (/\b(open|launch|battery|wifi|volume|mute|clipboard|remind)\b/.test(low)) return "OS-OPS";
+    return "NEURAL";
+  }
+  function setHudState(s, tag) { hudState = s; if (window._novaSceneState) window._novaSceneState(s, tag); }
 
   function tickClock() {
     const n = new Date(), p = x => String(x).padStart(2,"0");
@@ -1492,6 +1552,7 @@ HUD_HTML = r"""<!DOCTYPE html>
       } else {
         const p = document.createElement("div"); p.className = "msg-body";
         p.innerHTML = block.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+          .replace(/"/g,"&quot;").replace(/'/g,"&#39;")
           .replace(/\*\*(.+?)\*\*/g,"<strong>$1</strong>").replace(/`([^`]+)`/g,"<code>$1</code>")
           .replace(/^\* /gm,"• ");
         frag.appendChild(p);
@@ -1694,7 +1755,7 @@ HUD_HTML = r"""<!DOCTYPE html>
     const cmd = inputEl.value.trim(); if (!cmd) return;
     stopPolling(); inputEl.value = ""; currentGateId = "";
     safetyGate.classList.remove("active"); runBtn.disabled = true;
-    statusEl.textContent = "PROCESSING..."; setHudState("thinking"); beginStream(cmd);
+    statusEl.textContent = "PROCESSING..."; setHudState("thinking", _inferTaskTag(cmd)); beginStream(cmd);
     try {
       const resp = await novaFetch("/api/run", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({cmd}) });
       const contentType = resp.headers.get("content-type") || "";
@@ -1741,7 +1802,8 @@ HUD_HTML = r"""<!DOCTYPE html>
   function initJarvisScene() {
     const canvas = document.getElementById("waveCanvas");
     const stage  = document.getElementById("orbiterStage");
-    const img    = document.getElementById("orbiterImg");
+    const stateLabelEl = document.getElementById("coreStateLabel");
+    const taskTagEl = document.getElementById("coreTaskTag");
     if (!canvas) return;
 
     function resize() { const r = canvas.parentElement.getBoundingClientRect(); canvas.width = r.width; canvas.height = r.height; }
@@ -1749,10 +1811,10 @@ HUD_HTML = r"""<!DOCTYPE html>
     const ctx = canvas.getContext("2d");
 
     const C = {
-      idle:      { hex:"#38BDF8", rgb:"56,189,248",  imgHue:0,   sweepDur:"5s"  },
-      listening: { hex:"#10B981", rgb:"16,185,129",  imgHue:148, sweepDur:"2.5s"},
-      speaking:  { hex:"#00C8FF", rgb:"0,200,255",   imgHue:188, sweepDur:"4s"  },
-      thinking:  { hex:"#F59E0B", rgb:"245,158,11",  imgHue:34,  sweepDur:"0.8s"},
+      idle:      { hex:"#38BDF8", rgb:"56,189,248",  label:"IDLE",      tag:"CORE // READY",   sweepDur:"5s",   arcDur:"18s" },
+      listening: { hex:"#10B981", rgb:"16,185,129",  label:"LISTENING", tag:"AUDIO // ARRAY",  sweepDur:"2.5s", arcDur:"8s"  },
+      speaking:  { hex:"#00C8FF", rgb:"0,200,255",   label:"SPEAKING",  tag:"VOICE // SYNTH",  sweepDur:"4s",   arcDur:"10s" },
+      thinking:  { hex:"#F59E0B", rgb:"245,158,11",  label:"THINKING",  tag:"NEURAL // EXEC",  sweepDur:"0.8s", arcDur:"3s"  },
     };
 
     const particles = Array.from({length:24}, (_, i) => ({
@@ -1762,26 +1824,45 @@ HUD_HTML = r"""<!DOCTYPE html>
       size:  1.4 + Math.random()*1.2,
     }));
 
-    let state = "idle", a1 = 0, a2 = 0, curHue = 0, mouseX = 0, mouseY = 0, lastTs = 0;
+    let state = "idle", a1 = 0, a2 = 0, mouseX = 0, mouseY = 0, lastTs = 0;
     const ripples = [];
     let nextRipple = 0;
 
     const sweepEl = document.getElementById("radarSweep");
+    const arcOuterEl = document.getElementById("coreArcOuter");
+    const arcInnerEl = document.getElementById("coreArcInner");
+    const corePolys = document.querySelectorAll(".core-poly");
     const radarRings = document.querySelectorAll(".radar-ring");
-    const radarCross = document.querySelectorAll(".radar-cross");
     const radarTicks = document.getElementById("radarTicks");
     const radarPulse = document.getElementById("radarPulse");
 
     document.addEventListener("mousemove", e => { mouseX = (e.clientX/window.innerWidth-0.5)*2; mouseY = (e.clientY/window.innerHeight-0.5)*2; });
 
-    window._novaSceneState = function(s) {
+    window._novaSceneState = function(s, customTag) {
       state = s;
       const col = C[s] || C.idle;
       if (sweepEl) sweepEl.style.animationDuration = col.sweepDur;
+      if (arcOuterEl) {
+        arcOuterEl.style.animationDuration = col.arcDur;
+        arcOuterEl.setAttribute("stroke", col.hex);
+      }
+      if (arcInnerEl) {
+        arcInnerEl.style.animationDuration = (parseFloat(col.arcDur) * 0.65).toFixed(1) + "s";
+        arcInnerEl.setAttribute("stroke", col.hex);
+      }
+      corePolys.forEach(el => el.setAttribute("stroke", col.hex));
       const dim = s === "idle" ? "#1C2733" : col.hex;
       radarRings.forEach(el => el.setAttribute("stroke", dim));
       if (radarTicks) radarTicks.setAttribute("stroke", col.hex);
       if (radarPulse) radarPulse.setAttribute("stroke", col.hex);
+      if (stateLabelEl) {
+        stateLabelEl.textContent = customTag && s === "thinking" ? customTag : col.label;
+        stateLabelEl.style.color = col.hex;
+        stateLabelEl.style.textShadow = `0 0 10px rgba(${col.rgb},0.55)`;
+      }
+      if (taskTagEl) {
+        taskTagEl.textContent = customTag ? `${col.label} // ${customTag}` : col.tag;
+      }
     };
 
     function draw(ts) {
@@ -1830,6 +1911,17 @@ HUD_HTML = r"""<!DOCTYPE html>
       ctx.globalAlpha = 1;
 
       if (state === "thinking") {
+        // Dual counter-rotating turbine arcs + radial tick ring
+        [
+          { r: baseR*0.76, ang: a1 * 1.6, span: Math.PI * 0.55 },
+          { r: baseR*0.92, ang: a2 * 1.9, span: Math.PI * 0.45 },
+        ].forEach(arc => {
+          ctx.strokeStyle = col.hex;
+          ctx.lineWidth = 2.2;
+          ctx.globalAlpha = 0.85;
+          ctx.beginPath(); ctx.arc(cx, cy, arc.r, arc.ang, arc.ang + arc.span); ctx.stroke();
+          ctx.beginPath(); ctx.arc(cx, cy, arc.r, arc.ang + Math.PI, arc.ang + Math.PI + arc.span); ctx.stroke();
+        });
         [baseR*0.78, baseR*0.95].forEach((r,i) => {
           const off = (i===0 ? a1 : a2) * 1.4;
           for (let t = 0; t < 12; t++) {
@@ -1855,13 +1947,7 @@ HUD_HTML = r"""<!DOCTYPE html>
         ctx.globalAlpha = 1;
       }
 
-      if (stage) stage.style.transform = `translate(calc(-50% + ${(mouseX*8).toFixed(1)}px), calc(-50% + ${(mouseY*8).toFixed(1)}px))`;
-      if (img) {
-        curHue += (col.imgHue - curHue) * 0.05;
-        const sat = state !== "idle" ? 1.25 : 1;
-        const brt = state !== "idle" ? 1.1  : 1;
-        img.style.filter = `hue-rotate(${curHue.toFixed(1)}deg) saturate(${sat}) brightness(${brt})`;
-      }
+      if (stage) stage.style.transform = `translate(calc(-50% + ${(mouseX*6).toFixed(1)}px), calc(-50% + ${(mouseY*6).toFixed(1)}px))`;
     }
     requestAnimationFrame(draw);
   }
@@ -1917,9 +2003,13 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
             return False
 
         token = (self.headers.get("X-Nova-Token") or "").strip()
-        if not token or not secrets.compare_digest(token, HUD_TOKEN):
+        if not token:
             self.close_connection = True
-            self._send_json({"error": "Forbidden: invalid or missing X-Nova-Token."}, status=403)
+            self._send_json({"error": "Unauthorized: missing X-Nova-Token."}, status=401)
+            return False
+        if not secrets.compare_digest(token, HUD_TOKEN):
+            self.close_connection = True
+            self._send_json({"error": "Forbidden: invalid X-Nova-Token."}, status=403)
             return False
         return True
 
@@ -2166,6 +2256,30 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 plan_paths = [(Path(src), Path(dst)) for src, dst in raw_plan]
                 result_msg = execute_folder_organization(plan_paths)
                 self._send_json({"text": result_msg, "status": "Folder organized safely."})
+            elif kind == "kill_process":
+                target_proc = str(pending_payload.get("target") or "").strip()
+                if not target_proc or not re.match(r"^[a-zA-Z0-9_.-]+$", target_proc):
+                    self._send_json({"text": "Invalid process target.", "status": "Rejected."}, status=400)
+                    return
+                if sys.platform == "win32":
+                    if target_proc.isdigit():
+                        rc = subprocess.call(["taskkill", "/PID", target_proc, "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    else:
+                        img = target_proc if target_proc.lower().endswith(".exe") else f"{target_proc}.exe"
+                        rc = subprocess.call(["taskkill", "/IM", img, "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    msg = f"Sent taskkill to '{target_proc}' (rc={rc})."
+                else:
+                    if target_proc.isdigit():
+                        rc = subprocess.call(["kill", "-TERM", target_proc])
+                    else:
+                        rc = subprocess.call(["pkill", "-TERM", "-f", target_proc])
+                    msg = f"Sent SIGTERM to '{target_proc}' (rc={rc})."
+                self._send_json({"text": msg, "status": "Process signal sent."})
+            elif kind == "run_shell":
+                sh = str(pending_payload.get("shell") or "bash")
+                cmd_str = str(pending_payload.get("command") or "")
+                ok, out = execute_shell_command(sh, cmd_str)
+                self._send_json({"text": out, "status": "Shell command executed." if ok else "Shell command failed."})
             else:
                 self._send_json({"text": "Unknown safety action.", "status": "Rejected."}, status=400)
             return
@@ -2179,195 +2293,58 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
             lower = cmd.lower()
             brain = NovaMemoryBrain(DB_PATH)
 
-            if lower.startswith(("teach ", "remember ")) and len(cmd.split(" ", 1)) > 1:
+            if lower.startswith("teach ") and len(cmd.split(" ", 1)) > 1:
                 rule = cmd.split(" ", 1)[1].strip()
-                brain.remember_correction("User preference", rule)
                 save_memorized_fact(rule)
-                self._send_json({"text": f"Got it. Memorized permanently: {rule}", "status": "Memory updated."})
+
+            is_greeting = bool(
+                re.match(r"^(hi|hello|hey|namaste|yo|good morning|good evening|hello nova|hi nova|hey nova)[!.?\s]*$", cmd, re.I)
+            )
+            recent_history = [] if is_greeting else get_recent_chat(limit=6)
+            facts = [] if is_greeting else get_all_memorized_facts(limit=10)
+            with STATE_LOCK:
+                selected_mode = STATE["lang"]
+
+            routed = route_command(
+                cmd,
+                db_path=DB_PATH,
+                brain=brain,
+                recent_history=recent_history,
+                facts=facts,
+                lang_mode=selected_mode,
+                execute_llm=False,
+            )
+
+            routed_data = routed.get("data") or {}
+            messages = routed_data.get("messages")
+            gate = routed_data.get("gate")
+            immediate_outputs = routed_data.get("immediate_outputs") or []
+
+            if routed.get("requires_approval") and gate and not messages:
+                save_chat_turn("user", cmd)
+                gate_id = _stage_pending_action(gate)
+                self._send_json({
+                    "type": "safety",
+                    "gate_id": gate_id,
+                    "message": gate["message"],
+                    "text": routed.get("text", ""),
+                })
                 return
 
-            if lower.rstrip(".!?") in ("memory", "what do you remember", "show memory"):
-                rules = brain.list_rules()
-                facts = get_all_memorized_facts()
-                lines = [f"• {f}" for f in facts] + [f"• [{r['category']}] {r['rule']}" for r in rules]
-                txt = "Nothing memorized yet. Tell me any fact or preference!" if not lines else "Here is what I remember:\n" + "\n".join(lines)
-                self._send_json({"text": txt, "status": "Memory loaded."})
+            if not messages:
+                if routed.get("source") in ("clock", "alarm", "reminder", "memory", "action", "os"):
+                    save_chat_turn("user", cmd)
+                self._send_json({
+                    "text": routed.get("text", ""),
+                    "status": f"Completed ({routed.get('source', 'core')}).",
+                })
                 return
 
-            clauses = parse_compound_or_single_intents(cmd)
+            if gate:
+                _stage_pending_action(gate)
 
-            # LLM intent classifier fallback ONLY when desktop/tool keywords are present
-            if clauses is None and not lower.startswith("search ") and should_invoke_llm_classifier(cmd):
-                intent = classify_intent_with_llm(cmd)
-                tool = intent.get("tool", "chat")
-                if tool == "screen_ocr":
-                    q = str(intent.get("query") or "").strip() or f"Examine the extracted screen text and answer: {cmd}"
-                    clauses = [{"kind": "screen_ocr", "query": q}]
-                elif tool == "system" and intent.get("action") in (
-                    "battery", "wifi", "volume_up", "volume_down", "volume_mute", "screenshot"
-                ):
-                    clauses = [{"kind": "sys_ctrl", "action": intent["action"]}]
-                elif tool == "open_app" and intent.get("target"):
-                    cand_t = str(intent["target"]).strip()
-                    if _is_plausible_app_target(cand_t):
-                        clauses = [{"kind": "open", "target": cand_t}]
-                elif tool == "clipboard":
-                    q = str(intent.get("query") or "").strip() or "Summarize or explain the copied clipboard content clearly."
-                    clauses = [{"kind": "clipboard", "query": q}]
-                elif tool == "reminder":
-                    try:
-                        dur_sec = int(intent.get("duration_seconds") or 0)
-                    except (TypeError, ValueError):
-                        dur_sec = 0
-                    rem_task = str(intent.get("task") or "").strip()
-                    if dur_sec > 0 and rem_task:
-                        clauses = [{"kind": "reminder", "seconds": dur_sec, "task": rem_task}]
-                elif tool == "file_qa" and intent.get("target"):
-                    cand_p = str(intent["target"]).strip().strip('"').strip("'")
-                    if _looks_like_real_path_token(cand_p, was_quoted=False):
-                        q = str(intent.get("query") or "").strip() or "Provide a clear, concise summary of this file or document and its key points."
-                        clauses = [{"kind": "file_qa", "path": cand_p, "query": q}]
-
-            immediate_outputs: list[str] = []
-            grounded_blocks: list[str] = []
-            grounded_queries: list[str] = []
-            staged_gate: dict | None = None
-            staged_gate_id = ""
-
-            if clauses:
-                for clause_item in clauses:
-                    c_kind = clause_item["kind"]
-                    if c_kind == "health":
-                        immediate_outputs.append(get_system_health_summary())
-                    elif c_kind == "list_reminders":
-                        immediate_outputs.append(list_active_reminders())
-                    elif c_kind == "alarm":
-                        # Store in SQLite (same reminders table, watcher fires it in-process too)
-                        with DB_LOCK, open_db(DB_PATH) as _conn:
-                            _conn.execute(
-                                "INSERT INTO reminders (task, due_epoch, due_label, fired) VALUES (?, ?, ?, 0)",
-                                (clause_item["task"], clause_item["epoch"], clause_item["label"]),
-                            )
-                            _conn.commit()
-                        win_note = register_windows_alarm(
-                            clause_item["task"], clause_item["dt"], clause_item["task"]
-                        )
-                        immediate_outputs.append(
-                            f"Alarm set for {clause_item['label']} — {clause_item['task']}\n{win_note}"
-                        )
-                    elif c_kind == "reminder":
-                        immediate_outputs.append(
-                            create_reminder_from_seconds(clause_item["seconds"], clause_item["task"])
-                        )
-                    elif c_kind == "sys_ctrl":
-                        immediate_outputs.append(control_windows_system(clause_item["action"]))
-                    elif c_kind == "files":
-                        immediate_outputs.append(inspect_folder(clause_item["folder"]))
-                    elif c_kind == "organize":
-                        folder_p, plan, preview = plan_folder_organization(clause_item["folder"])
-                        immediate_outputs.append(preview)
-                        if plan and staged_gate is None:
-                            gate_msg = f"Safety Gate: Approve organizing {len(plan)} file(s) in {folder_p}?"
-                            staged_gate = {
-                                "kind": "organize",
-                                "folder": str(folder_p),
-                                "plan": [(str(s), str(d)) for s, d in plan],
-                                "message": gate_msg,
-                            }
-                            staged_gate_id = _stage_pending_action(staged_gate)
-                    elif c_kind == "browser":
-                        if staged_gate is None:
-                            gate_msg = f"Safety Gate: Allow NOVA to open {clause_item['url']} and {clause_item['goal']}?"
-                            staged_gate = {
-                                "kind": "browser",
-                                "url": clause_item["url"],
-                                "goal": clause_item["goal"],
-                                "message": gate_msg,
-                            }
-                            staged_gate_id = _stage_pending_action(staged_gate)
-                    elif c_kind == "open":
-                        resolved_target, label = resolve_windows_launch_target(clause_item["target"])
-                        if label.startswith("BLOCKED:"):
-                            reason = label.split(":", 1)[-1]
-                            immediate_outputs.append(f"Blocked by security policy: {reason}")
-                        elif not resolved_target or label.startswith("NOT_FOUND:"):
-                            missing = label.split(":", 1)[-1]
-                            immediate_outputs.append(
-                                f"PC app '{missing}' not found in APP_ALIASES or Windows Start Menu."
-                            )
-                        elif staged_gate is None:
-                            gate_msg = f"Safety Gate: Allow NOVA to launch {label} on Windows?"
-                            staged_gate = {
-                                "kind": "open",
-                                "raw_target": clause_item["target"],
-                                "resolved_target": resolved_target,
-                                "label": label,
-                                "message": gate_msg,
-                            }
-                            staged_gate_id = _stage_pending_action(staged_gate)
-                    elif c_kind == "screen_ocr":
-                        ocr_text, ocr_status = capture_screen_ocr()
-                        if ocr_text:
-                            grounded_blocks.append(
-                                f"ACTIVE WINDOWS SCREEN OCR TEXT ({ocr_status}):\n```\n{ocr_text}\n```"
-                            )
-                            grounded_queries.append(clause_item["query"])
-                        else:
-                            immediate_outputs.append(ocr_status)
-                    elif c_kind == "clipboard":
-                        clip_text, clip_status = get_windows_clipboard()
-                        if clip_text:
-                            grounded_blocks.append(
-                                f"WINDOWS CLIPBOARD CONTENT ({clip_status}):\n```\n{clip_text}\n```"
-                            )
-                            grounded_queries.append(clause_item["query"])
-                        else:
-                            immediate_outputs.append(clip_status)
-                    elif c_kind == "file_qa":
-                        ctx_text, status_msg = read_target_context(clause_item["path"])
-                        if ctx_text:
-                            grounded_blocks.append(
-                                f"LOCAL DOCUMENT / CODEBASE CONTEXT ({status_msg}):\n{ctx_text}"
-                            )
-                            grounded_queries.append(clause_item["query"])
-                        else:
-                            immediate_outputs.append(status_msg)
-
-                if not grounded_blocks:
-                    if staged_gate is not None:
-                        save_chat_turn("user", cmd)
-                        self._send_json({
-                            "type": "safety",
-                            "gate_id": staged_gate_id,
-                            "message": staged_gate["message"],
-                            "text": "\n\n".join(immediate_outputs),
-                        })
-                        return
-                    if immediate_outputs:
-                        self._send_json({
-                            "text": "\n\n".join(immediate_outputs),
-                            "status": "Completed.",
-                        })
-                        return
-
-            extra_context_block = "\n\n".join(grounded_blocks)
-            effective_user_query = "\n".join(grounded_queries) if grounded_queries else cmd
-            has_grounded_context = bool(grounded_blocks)
-
-            recent_history = get_recent_chat(limit=6)
-            is_explicit_search = (not has_grounded_context) and lower.startswith("search ")
-            should_search = False
-            if has_grounded_context:
-                resolved_query = effective_user_query
-            elif is_explicit_search:
-                should_search = True
-                raw_search_topic = cmd[7:].strip()
-                resolved_query = resolve_pronouns_with_history(raw_search_topic, recent_history)
-            elif needs_live_search(cmd):
-                should_search = True
-                resolved_query = resolve_pronouns_with_history(cmd, recent_history)
-            else:
-                resolved_query = cmd
+            has_grounded_context = bool(routed_data.get("has_grounded_context"))
+            ctx_size = int(routed_data.get("num_ctx") or OLLAMA_NUM_CTX)
             save_chat_turn("user", cmd)
 
             self.send_response(200)
@@ -2399,66 +2376,6 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                     send_chunk(prefix_txt)
                     full_assistant_reply += prefix_txt
 
-                web_results = None
-                if should_search:
-                    q = resolved_query[7:].strip() if (is_explicit_search and resolved_query.lower().startswith("search ")) else resolved_query.strip()
-                    web_results = free_web_search(q)
-
-                is_greeting = bool(re.match(r"^(hi|hello|hey|namaste|yo|good morning|good evening|hello nova|hi nova|hey nova)[!.?\s]*$", cmd.strip(), re.I))
-
-                rules = [] if is_greeting else brain.recall_relevant_rules(resolved_query)
-                facts = [] if is_greeting else get_all_memorized_facts(limit=10)
-
-                memory_block = []
-                if extra_context_block:
-                    memory_block.append(extra_context_block)
-                if facts:
-                    memory_block.append("BACKGROUND USER FACTS (reference ONLY if directly relevant):\n" + "\n".join(f"- {f}" for f in facts))
-                if rules:
-                    memory_block.append("USER PREFERENCES:\n" + "\n".join(f"- {r['rule']}" for r in rules))
-                if web_results:
-                    memory_block.append("LIVE WEB SEARCH RESULTS (use these exact facts):\n" + web_results)
-
-                with STATE_LOCK:
-                    selected_mode = STATE["lang"]
-
-                effective_lang = detect_reply_language(cmd, selected_mode)
-
-                if effective_lang == "en":
-                    lang_instruction = (
-                        "Reply ONLY in clear, natural English. "
-                        "Write smooth, natural sentences."
-                    )
-                elif effective_lang == "hi":
-                    lang_instruction = (
-                        "Reply ONLY in natural Hindi (Devanagari script, e.g. नमस्ते, मैं आपकी कैसे मदद कर सकता हूँ?). "
-                        "Write smooth sentences."
-                    )
-                else:
-                    lang_instruction = (
-                        "Reply in natural, conversational Hinglish (Hindi + English mix in Roman script). "
-                        "Write smooth, clear sentences."
-                    )
-
-                system_prompt = (
-                    "You are NOVA, a local desktop AI assistant wired into the user's Windows + WSL2 PC.\n"
-                    f"{lang_instruction}\n"
-                    "You have real local tools for Screen OCR, Windows app launching, battery/wifi/volume controls, clipboard reading, reminders, and file Q&A. "
-                    "Never say 'as a text-based assistant I cannot access your screen or system information'. "
-                    "CRITICAL: Never claim you set a reminder, launched an app, changed system settings, or read a file unless the actual tool output or extracted text is provided in this prompt. "
-                    "If a user asks for a reminder without a clear duration (e.g. 'remind me tomorrow') or a file read without a valid path, ask them to specify the exact duration or file path. "
-                    "If the user greets you, respond briefly and naturally without bringing up past topics unprompted."
-                )
-
-                messages = [{"role": "system", "content": system_prompt}]
-                if not is_greeting and not has_grounded_context:
-                    for turn in recent_history[-4:]:
-                        messages.append({"role": turn["role"], "content": turn["content"]})
-
-                user_payload = "\n\n".join(memory_block + [f"USER: {resolved_query}"])
-                messages.append({"role": "user", "content": user_payload})
-
-                ctx_size = OLLAMA_GROUNDED_NUM_CTX if len(extra_context_block) > 3500 else OLLAMA_NUM_CTX
                 payload = {
                     "model": BRAIN_MODEL,
                     "stream": True,
@@ -2468,6 +2385,7 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                         "num_thread": OLLAMA_NUM_THREAD,
                         "num_predict": 450,
                         "temperature": 0.3,
+                        "repeat_penalty": 1.15,
                     },
                     "messages": messages,
                 }
@@ -2514,22 +2432,37 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
 
 
 def launch_windows_app_window(url: str):
-    chrome_paths = [
-        "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
-        "/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-        "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-        "/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe",
-    ]
+    if sys.platform == "win32":
+        chrome_paths = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ]
+    else:
+        chrome_paths = [
+            "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
+            "/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+            "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+            "/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe",
+        ]
     for exe in chrome_paths:
-        if os.path.exists(exe):
+        if exe and os.path.exists(exe):
             subprocess.Popen(
                 [exe, f"--app={url}", "--window-size=860,600"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             return
+    if sys.platform == "win32":
+        try:
+            os.startfile(url)  # type: ignore[attr-defined]
+            return
+        except OSError:
+            pass
     if shutil.which("cmd.exe"):
-        subprocess.Popen(["cmd.exe", "/c", "start", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(["cmd.exe", "/c", "start", "", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def prewarm_models():
@@ -2559,16 +2492,24 @@ def main():
     init_conversation_db()
     threading.Thread(target=reminder_watcher_loop, daemon=True).start()
     threading.Thread(target=idle_model_reaper_loop, daemon=True).start()
-    threading.Timer(2.0, prewarm_models).start()
-    server = ThreadingHTTPServer(("0.0.0.0", HUD_PORT), NovaHUDHandler)
+    prewarm_timer = threading.Timer(2.0, prewarm_models)
+    prewarm_timer.daemon = True
+    prewarm_timer.start()
+    server = ThreadingHTTPServer(("127.0.0.1", HUD_PORT), NovaHUDHandler)
     url = f"http://127.0.0.1:{HUD_PORT}"
     print(f"NOVA Phase 11.1 HUD live at {url} (Keep this terminal open while using HUD)")
-    threading.Timer(0.4, launch_windows_app_window, args=(url,)).start()
+    launch_timer = threading.Timer(0.4, launch_windows_app_window, args=(url,))
+    launch_timer.daemon = True
+    launch_timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping NOVA HUD...")
+    finally:
+        prewarm_timer.cancel()
+        launch_timer.cancel()
         server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":

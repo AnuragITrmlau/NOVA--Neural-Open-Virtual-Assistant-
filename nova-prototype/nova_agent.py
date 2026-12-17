@@ -3,14 +3,20 @@ NOVA Phase-3 Working Prototype — Multi-Step Browser Agent + Auto Live Search +
 Hardware Profile: 8GB RAM Linux Laptop (CPU Only)
 Run: python3 nova_agent.py
 """
+import concurrent.futures
 import json
+import re
 import sys
+from datetime import datetime
 from typing import Dict, List, Optional
 import requests
 from playwright.sync_api import sync_playwright
 from memory_brain import NovaMemoryBrain
 from tools_os import free_web_search, inspect_folder, organize_folder_safe, safe_open_linux_app
 from agent_browser import run_multi_step_task
+from core.action_loader import match_and_run_action, reload_actions
+from core.plugin_loader import reload_plugins
+from core.router import execute_shell_command, route_command
 
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
 BRAIN_MODEL = "qwen2.5:3b"
@@ -79,6 +85,28 @@ def scan_website_live(url: str) -> List[Dict[str, str]]:
     return elements
 
 
+_LIVE_TIME_RE = re.compile(
+    r"^(?:(?:hey\s+nova|nova|please|can\s+you|tell\s+me)\s+)*"
+    r"(?:"
+    r"(?:what(?:'s|s|\s+is)\s+(?:the\s+)?(?:current\s+)?(?:local\s+)?(?:time|date)(?:\s+(?:now|today|right\s+now))?)"
+    r"|(?:what\s+time\s+is\s+it(?:\s+now|\s+right\s+now)?)"
+    r"|(?:what\s+day\s+is\s+(?:it|today))"
+    r"|(?:(?:current|local)\s+(?:time|date)(?:\s+now)?)"
+    r"|(?:(?:time|date)\s+(?:now|today))"
+    r"|(?:today(?:'s|s)?\s+date)"
+    r"|(?:abhi\s+(?:kya\s+)?time\s+hai|kitne\s+baje\s+hai|aaj\s+(?:kya\s+|ki\s+)?(?:date|tarikh)\s*(?:kya\s*)?hai)"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _get_live_datetime_answer(text: str) -> Optional[str]:
+    if not _LIVE_TIME_RE.match(text.strip().rstrip(".!?")):
+        return None
+    now = datetime.now()
+    return f"Current local date & time: {now.strftime('%A, %B %d, %Y — %I:%M:%S %p')}"
+
+
 def stream_local_ollama(
     user_prompt: str,
     learned_rules: List[Dict],
@@ -98,12 +126,13 @@ def stream_local_ollama(
 
     full_user_msg = "\n\n".join(context_parts + [f"USER REQUEST: {user_prompt}"])
 
+    now_str = datetime.now().strftime("%A, %B %d, %Y %I:%M %p")
     payload = {
         "model": BRAIN_MODEL,
         "stream": True,
         "options": {"num_ctx": 4096, "temperature": 0.25},
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": f"{SYSTEM_PROMPT}\nCurrent local date & time: {now_str}"},
             {"role": "user", "content": full_user_msg},
         ],
     }
@@ -125,10 +154,51 @@ def stream_local_ollama(
     return "".join(full_reply)
 
 
+_BROWSER_TRIGGER_RE = re.compile(
+    r"\b(?:go\s+to|browse(?:\s+to)?|visit|navigate\s+to|click\s+on|fill\s+form\s+on)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_browser_intent(text: str):
+    """Return (url, goal) for natural-language browser phrases, else (None, None)."""
+    # Explicit http/https URL + a browser verb
+    m = re.search(r"https?://\S+", text)
+    if m and _BROWSER_TRIGGER_RE.search(text):
+        return m.group(0).rstrip(".,;"), text
+    # "go to X.tld" / "browse X.tld" without explicit scheme
+    m2 = re.search(
+        r"\b(?:go\s+to|browse(?:\s+to)?|visit|navigate\s+to)\s+((?:www\.)?[\w-]+\.[\w.]{2,}(?:/\S*)?)",
+        text,
+        re.IGNORECASE,
+    )
+    if m2:
+        url = m2.group(1).rstrip(".,;")
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        return url, text
+    return None, None
+
+
+def _run_browser_safe(url: str, goal: str, timeout: int = 120) -> str:
+    """run_multi_step_task with an outer wall-clock timeout and clean error string."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(run_multi_step_task, url, goal)
+        try:
+            return fut.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            return f"Browser task timed out after {timeout}s."
+        except Exception as exc:
+            return f"Browser error: {str(exc).splitlines()[0]}"
+
+
 def main() -> None:
     brain = NovaMemoryBrain()
+    loaded_actions = reload_actions()
+    loaded_plugins = reload_plugins()
     print("==================================================================")
     print(f" NOVA Phase 3 Active | Local Model: {BRAIN_MODEL} (Multi-Step + Auto-Search)")
+    print(f" Loaded Actions: {', '.join(loaded_actions.keys()) or 'none'} | Plugins: {len(loaded_plugins)}")
     print(" Commands:")
     print("   scan <https://url> <question>  -> Live-scan website & explain")
     print("   do <https://url> <goal>        -> Multi-step browser automation")
@@ -201,16 +271,7 @@ def main() -> None:
                 print(f"[NOVA Operator Error] {exc}")
             continue
 
-        live_ui = None
-        web_results = None
-        question = raw
-
-        if raw.lower().startswith("search "):
-            query = raw[7:].strip()
-            print(f"[NOVA Search] Searching live web for '{query}'...")
-            web_results = free_web_search(query)
-            question = f"Answer clearly using these live search results: {query}"
-        elif raw.lower().startswith("scan "):
+        if raw.lower().startswith("scan "):
             parts = raw.split(" ", 2)
             if len(parts) < 3:
                 print("Usage: scan https://example.com How do I find settings?")
@@ -220,20 +281,71 @@ def main() -> None:
             prev_ui = brain.update_site_map(url, live_ui)
             if prev_ui and prev_ui != live_ui:
                 print("[NOVA Live Eye] Website UI change detected! Updated local map automatically.")
-        elif needs_live_search(raw):
-            print(f"[NOVA Auto-Search] Fetching live web info for '{raw}'...")
+            rules = brain.recall_relevant_rules(question)
             try:
-                web_results = free_web_search(raw)
-            except Exception as exc:
-                print(f"[NOVA Search Warning] {exc}")
+                stream_local_ollama(question, rules, live_ui, None)
+            except requests.exceptions.ConnectionError:
+                print("\n[Error] Ollama is not running. Start it with: nohup ollama serve &")
+            continue
 
-        last_prompt = question
-        rules = brain.recall_relevant_rules(question)
-        if rules:
-            print(f"[NOVA Brain] Applying {len(rules)} learned memory rule(s)...")
+        if raw.lower() in {"reload actions", "reload plugins"}:
+            acts = reload_actions()
+            plgs = reload_plugins()
+            print(f"[NOVA Loader] Reloaded {len(acts)} action(s) and {len(plgs)} plugin(s).")
+            continue
 
+        routed = route_command(raw, brain=brain, execute_llm=False)
+        routed_data = routed.get("data") or {}
+
+        if routed.get("source") == "browser" and routed_data.get("gate"):
+            gate = routed_data["gate"]
+            print(f"[NOVA Browser] Starting task on {gate['url']} ...")
+            result = _run_browser_safe(gate["url"], gate["goal"])
+            print(f"[NOVA Browser] Done: {result}")
+            continue
+
+        if routed.get("requires_approval") and routed_data.get("gate") and not routed_data.get("messages"):
+            gate = routed_data["gate"]
+            confirm = input(f"[Safety Gate] {gate['message']} (y/n): ").strip().lower()
+            if confirm != "y":
+                print("Cancelled safely.")
+            elif gate.get("kind") == "open":
+                from win_bridge import launch_resolved_target
+                print(launch_resolved_target(gate["resolved_target"], gate["label"]))
+            elif gate.get("kind") == "organize":
+                from tools_os import execute_folder_organization
+                from pathlib import Path
+                print(execute_folder_organization([(Path(s), Path(d)) for s, d in gate["plan"]]))
+            elif gate.get("kind") == "run_shell":
+                _, out = execute_shell_command(gate.get("shell", "bash"), gate.get("command", ""))
+                print(out)
+            continue
+
+        messages = routed_data.get("messages")
+        if not messages:
+            print(f"\nNOVA ({routed.get('source', 'core')}) > {routed.get('text', '')}")
+            continue
+
+        last_prompt = raw
         try:
-            stream_local_ollama(question, rules, live_ui, web_results)
+            payload = {
+                "model": BRAIN_MODEL,
+                "stream": True,
+                "options": {"num_ctx": int(routed_data.get("num_ctx") or 2048), "temperature": 0.25},
+                "messages": messages,
+            }
+            print("\nNOVA > ", end="", flush=True)
+            with requests.post(OLLAMA_CHAT_URL, json=payload, stream=True, timeout=120) as resp:
+                resp.raise_for_status()
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    chunk = json.loads(line.decode("utf-8"))
+                    token = chunk.get("message", {}).get("content", "")
+                    if token:
+                        sys.stdout.write(token)
+                        sys.stdout.flush()
+            print()
         except requests.exceptions.ConnectionError:
             print("\n[Error] Ollama is not running. Start it with: nohup ollama serve &")
 

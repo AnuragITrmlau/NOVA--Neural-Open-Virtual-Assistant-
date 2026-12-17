@@ -5,6 +5,7 @@ Every modifying operation pauses for explicit Yes/No user confirmation.
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -146,7 +147,20 @@ def free_web_search(query: str, max_results: int = 5) -> str:
 
 
 def safe_open_linux_app(app_or_path: str) -> str:
-    """Safely opens a Linux folder, URL, or app after checking user confirmation."""
+    """Safely opens a folder, URL, or app after checking user confirmation (cross-platform Windows + Linux)."""
+    if sys.platform == "win32":
+        from win_bridge import launch_resolved_target, resolve_windows_launch_target
+
+        resolved, label = resolve_windows_launch_target(app_or_path)
+        if label.startswith("BLOCKED:"):
+            return f"Blocked by security policy: {label.split(':', 1)[-1]}"
+        if not resolved or label.startswith("NOT_FOUND:"):
+            return f"Target not found: {app_or_path}"
+        confirm = input(f"[Safety Gate] Allow NOVA to launch {label}? (y/n): ").strip().lower()
+        if confirm != "y":
+            return "Action cancelled by user."
+        return launch_resolved_target(resolved, label)
+
     confirm = input(f"[Safety Gate] Allow NOVA to open '{app_or_path}'? (y/n): ").strip().lower()
     if confirm != "y":
         return "Action cancelled by user."
