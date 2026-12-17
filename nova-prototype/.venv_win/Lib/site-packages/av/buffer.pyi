@@ -1,0 +1,16 @@
+from collections.abc import Buffer as _Buffer
+from typing import final
+
+from typing_extensions import disjoint_base
+
+@final
+class ByteSource: ...
+
+@disjoint_base
+class Buffer(_Buffer):
+    @property
+    def buffer_size(self) -> int: ...
+    @property
+    def buffer_ptr(self) -> int: ...
+    def update(self, input: _Buffer) -> None: ...
+    def __buffer__(self, flags: int, /) -> memoryview: ...

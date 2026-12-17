@@ -46,7 +46,7 @@ STOPWORDS = {
 
 def open_db(db_path: Path | str = DB_PATH):
     """Open a short-lived SQLite connection with a 15s busy timeout wrapped in contextlib.closing."""
-    return contextlib.closing(sqlite3.connect(str(db_path), timeout=DB_TIMEOUT))
+    return contextlib.closing(sqlite3.connect(str(db_path), timeout=DB_TIMEOUT, check_same_thread=False))
 
 
 def _tokenize_meaningful(text: str) -> set[str]:
