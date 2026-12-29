@@ -24,7 +24,20 @@ import numpy as np
 import requests
 
 from memory_brain import DB_LOCK, DB_PATH as BRAIN_DB_PATH, NovaMemoryBrain, open_db
-from core.router import execute_shell_command, get_system_health_summary, route_command
+from core import event_bus
+from core.llm import (
+    OLLAMA_GEN_URL,
+    OLLAMA_KEEP_ALIVE,
+    OLLAMA_MODEL,
+    OLLAMA_NUM_CTX,
+    OLLAMA_NUM_THREAD,
+    LLMUnavailable,
+    chat as llm_chat,
+    describe_brain,
+    gemini_configured,
+    stream_chat,
+)
+from core.router import continue_after_gate, execute_approved_gate, route_command
 from tools_os import (
     execute_folder_organization,
     free_web_search,
@@ -45,13 +58,6 @@ from win_bridge import (
     POWERSHELL_EXE,
 )
 
-OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
-OLLAMA_GEN_URL = "http://localhost:11434/api/generate"
-BRAIN_MODEL = "qwen2.5:3b"
-OLLAMA_NUM_CTX = 2048
-OLLAMA_GROUNDED_NUM_CTX = 3072
-OLLAMA_NUM_THREAD = 4
-OLLAMA_KEEP_ALIVE = "5m"
 HUD_PORT = 7860
 HUD_TOKEN = secrets.token_urlsafe(32)
 ALLOWED_HOSTS = {f"127.0.0.1:{HUD_PORT}", f"localhost:{HUD_PORT}"}
@@ -175,7 +181,7 @@ def should_invoke_llm_classifier(cmd: str) -> bool:
 
 def classify_intent_with_llm(cmd: str) -> dict:
     """
-    Uses qwen2.5:3b with structured system/user messages and strict guardrails
+    Uses the hybrid brain with structured system/user messages and strict guardrails
     to classify natural desktop commands without hijacking coding or conceptual questions.
     """
     if not should_invoke_llm_classifier(cmd):
@@ -201,28 +207,10 @@ def classify_intent_with_llm(cmd: str) -> dict:
         "- Return ONLY valid JSON."
     )
     try:
-        res = requests.post(
-            OLLAMA_CHAT_URL,
-            json={
-                "model": BRAIN_MODEL,
-                "messages": [
-                    {"role": "system", "content": system_msg},
-                    {"role": "user", "content": cmd},
-                ],
-                "format": "json",
-                "stream": False,
-                "keep_alive": OLLAMA_KEEP_ALIVE,
-                "options": {
-                    "temperature": 0.0,
-                    "num_ctx": OLLAMA_NUM_CTX,
-                    "num_thread": OLLAMA_NUM_THREAD,
-                    "num_predict": 60,
-                },
-            },
-            timeout=15,
-        )
-        raw_content = res.json().get("message", {}).get("content", "{}")
-        parsed = json.loads(raw_content)
+        parsed = json.loads(llm_chat(
+            [{"role": "system", "content": system_msg}, {"role": "user", "content": cmd}],
+            json_mode=True, temperature=0.0, num_predict=60, timeout=15,
+        ))
         if isinstance(parsed, dict) and parsed.get("tool"):
             return parsed
     except Exception:
@@ -413,8 +401,7 @@ def reminder_watcher_loop():
             for task, due_label in fired_tasks:
                 msg = f"Reminder ({due_label}): {task}"
                 print(f"[Reminder] Fired: {msg}", flush=True)
-                with STATE_LOCK:
-                    STATE["due_alerts"].append(msg)
+                push_hud_alert(msg)
                 threading.Thread(
                     target=_trigger_windows_balloon,
                     args=("NOVA Reminder", task),
@@ -423,6 +410,79 @@ def reminder_watcher_loop():
         except Exception:
             pass
         time.sleep(2)
+
+
+# ---------------------------------------------------------------------------
+# Proactive alerts (event bus -> HUD)
+# ---------------------------------------------------------------------------
+TELEMETRY_INTERVAL_SEC = 10.0
+TELEMETRY_ALERT_AFTER = 3          # consecutive high samples, so short spikes stay quiet
+TELEMETRY_ALERT_COOLDOWN_SEC = 900.0
+MAX_QUEUED_ALERTS = 20
+
+
+def _alert_threshold(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except ValueError:
+        return default
+
+
+RAM_ALERT_PCT = _alert_threshold("NOVA_RAM_ALERT_PCT", 92)
+CPU_ALERT_PCT = _alert_threshold("NOVA_CPU_ALERT_PCT", 95)
+_HIGH_SAMPLES = {"RAM": 0, "CPU": 0}
+_LAST_ALERT_AT: dict = {}
+
+
+def push_hud_alert(message: str) -> None:
+    with STATE_LOCK:
+        STATE["due_alerts"].append(message)
+        del STATE["due_alerts"][:-MAX_QUEUED_ALERTS]
+
+
+def telemetry_loop():
+    """Sense CPU and RAM and publish them; whether to alert is up to the subscriber."""
+    import psutil
+
+    psutil.cpu_percent()  # the first reading is always 0
+    while True:
+        time.sleep(TELEMETRY_INTERVAL_SEC)
+        try:
+            event_bus.publish(event_bus.SYS_TELEMETRY, {
+                "cpu": psutil.cpu_percent(), "ram": psutil.virtual_memory().percent,
+            })
+        except Exception as exc:
+            print(f"[Telemetry] {exc}", flush=True)
+
+
+def on_telemetry(_topic: str, payload: dict) -> None:
+    for name, value, limit in (("RAM", payload["ram"], RAM_ALERT_PCT), ("CPU", payload["cpu"], CPU_ALERT_PCT)):
+        _HIGH_SAMPLES[name] = _HIGH_SAMPLES[name] + 1 if value >= limit else 0
+        last = _LAST_ALERT_AT.get(name)
+        cooled = last is None or time.monotonic() - last >= TELEMETRY_ALERT_COOLDOWN_SEC
+        if _HIGH_SAMPLES[name] >= TELEMETRY_ALERT_AFTER and cooled:
+            _LAST_ALERT_AT[name] = time.monotonic()
+            push_hud_alert(f"System alert: {name} is at {value:.0f}%. Things may slow down.")
+
+
+def on_net_status(_topic: str, payload: dict) -> None:
+    if payload["provider"] == "ollama" and payload["reason"]:
+        push_hud_alert(f"Brain alert: Gemini {payload['reason']}. Switched to local {payload['model']}.")
+    elif payload["provider"] == "gemini" and payload["previous"] == "ollama":
+        push_hud_alert(f"Brain alert: Gemini is back. Using {payload['model']}.")
+
+
+def on_action_event(topic: str, payload: dict) -> None:
+    summary = str(payload.get("text") or payload.get("message") or "").splitlines()
+    ok = "" if payload.get("ok") is None else f" ok={payload['ok']}"
+    print(f"[{topic}]{ok} {summary[0][:160] if summary else ''}", flush=True)
+
+
+def register_event_handlers() -> None:
+    event_bus.subscribe(event_bus.SYS_TELEMETRY, on_telemetry)
+    event_bus.subscribe(event_bus.NET_STATUS, on_net_status)
+    event_bus.subscribe(event_bus.ACTION_COMPLETED, on_action_event)
+    event_bus.subscribe(event_bus.SAFETY_TRIGGERED, on_action_event)
 
 
 def auto_memorize_background(user_msg: str):
@@ -438,24 +498,10 @@ If an explicit personal fact exists, return JSON: {{"fact": "short clear fact"}}
 Otherwise return JSON: {{"fact": ""}}
 Return ONLY valid JSON."""
     try:
-        res = requests.post(
-            OLLAMA_GEN_URL,
-            json={
-                "model": BRAIN_MODEL,
-                "prompt": prompt,
-                "format": "json",
-                "stream": False,
-                "keep_alive": OLLAMA_KEEP_ALIVE,
-                "options": {
-                    "temperature": 0.0,
-                    "num_ctx": OLLAMA_NUM_CTX,
-                    "num_thread": OLLAMA_NUM_THREAD,
-                    "num_predict": 60,
-                },
-            },
-            timeout=25,
+        raw = llm_chat(
+            [{"role": "user", "content": prompt}], json_mode=True, temperature=0.0, num_predict=60, timeout=60
         )
-        fact = json.loads(res.json().get("response", "{}")).get("fact", "").strip()
+        fact = str(json.loads(raw).get("fact") or "").strip()
         if fact:
             save_memorized_fact(fact)
             print(f"[Memory] Auto-memorized: {fact}", flush=True)
@@ -476,23 +522,9 @@ Recent conversation:
 Latest question: "{query}"
 Return ONLY the rewritten standalone question (1 line, no quotes)."""
     try:
-        res = requests.post(
-            OLLAMA_GEN_URL,
-            json={
-                "model": BRAIN_MODEL,
-                "prompt": prompt,
-                "stream": False,
-                "keep_alive": OLLAMA_KEEP_ALIVE,
-                "options": {
-                    "temperature": 0.0,
-                    "num_ctx": OLLAMA_NUM_CTX,
-                    "num_thread": OLLAMA_NUM_THREAD,
-                    "num_predict": 50,
-                },
-            },
-            timeout=20,
-        )
-        rewritten = res.json().get("response", "").strip().strip('"')
+        rewritten = llm_chat(
+            [{"role": "user", "content": prompt}], temperature=0.0, num_predict=50, timeout=20
+        ).strip('"')
         if rewritten and len(rewritten) < 150:
             print(f"[Context] Resolved '{query}' -> '{rewritten}'", flush=True)
             return rewritten
@@ -1604,7 +1636,7 @@ HUD_HTML = r"""<!DOCTYPE html>
     try {
       const r = await novaFetch("/api/alerts"); if (!r.ok) return;
       const data = await r.json();
-      if (data.alerts && data.alerts.length) { for (const msg of data.alerts) { appendMessage("nova", msg); statusEl.textContent = "REMINDER ALERT!"; speakText(msg); } }
+      if (data.alerts && data.alerts.length) { for (const msg of data.alerts) { appendMessage("nova", msg); statusEl.textContent = msg.startsWith("Reminder") ? "REMINDER ALERT!" : "SYSTEM ALERT"; speakText(msg); } }
     } catch {}
   }, 3000);
 
@@ -1795,6 +1827,7 @@ HUD_HTML = r"""<!DOCTYPE html>
     const data = await resp.json();
     if (data.text) appendMessage("nova", data.text);
     statusEl.textContent = data.status || (resp.ok ? "READY" : "REJECTED");
+    if (data.type === "safety") { currentGateId = data.gate_id || ""; safetyText.textContent = data.message; safetyGate.classList.add("active"); statusEl.textContent = "AWAITING APPROVAL"; }
     if (resp.ok && data.poll) startAgentPolling(); else if (data.text) speakText(data.text);
     setHudState("idle");
   }
@@ -1973,6 +2006,22 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _send_gate_result(self, gate: dict, ok: bool, text: str, status: str, poll: bool = False):
+        """Report an approved action, then carry on with the rest of the directive, if any."""
+        reply = {"text": text, "status": status}
+        if poll:
+            reply["poll"] = True
+        try:
+            follow = continue_after_gate(gate, ok, text, db_path=DB_PATH)
+        except Exception as exc:
+            follow = {"text": f"The action ran, but I couldn't finish the rest: {exc}", "requires_approval": False}
+        if follow and follow["requires_approval"]:
+            next_gate = follow["data"]["gate"]
+            reply.update(type="safety", gate_id=_stage_pending_action(next_gate), message=next_gate["message"])
+        elif follow and follow["text"]:
+            reply["text"] = follow["text"] if text in follow["text"] else f"{text}\n\n{follow['text']}"
+        self._send_json(reply)
 
     def _check_host(self) -> bool:
         host = (self.headers.get("Host") or "").strip().lower()
@@ -2229,8 +2278,10 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 return
 
             if not approved or not pending_payload:
+                more = pending_payload and (pending_payload.get("queue") or pending_payload.get("resume"))
                 self._send_json({
-                    "text": "Cancelled safely — zero changes were made.",
+                    "text": "Cancelled. That step was not run, and I stopped the rest of the request."
+                    if more else "Cancelled safely — zero changes were made.",
                     "status": "Action cancelled safely."
                 })
                 return
@@ -2240,46 +2291,11 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 url_arg = pending_payload["url"]
                 goal_arg = pending_payload["goal"]
                 threading.Thread(target=run_multi_step_task, args=(url_arg, goal_arg), daemon=True).start()
-                self._send_json({
-                    "text": f"Launching Stealth Chrome on {url_arg}...",
-                    "status": "Browser agent running...",
-                    "poll": True,
-                })
-            elif kind == "open":
-                result_msg = launch_resolved_target(
-                    pending_payload["resolved_target"],
-                    pending_payload["label"],
-                )
-                self._send_json({"text": result_msg, "status": "Windows action executed."})
-            elif kind == "organize":
-                raw_plan = pending_payload.get("plan") or []
-                plan_paths = [(Path(src), Path(dst)) for src, dst in raw_plan]
-                result_msg = execute_folder_organization(plan_paths)
-                self._send_json({"text": result_msg, "status": "Folder organized safely."})
-            elif kind == "kill_process":
-                target_proc = str(pending_payload.get("target") or "").strip()
-                if not target_proc or not re.match(r"^[a-zA-Z0-9_.-]+$", target_proc):
-                    self._send_json({"text": "Invalid process target.", "status": "Rejected."}, status=400)
-                    return
-                if sys.platform == "win32":
-                    if target_proc.isdigit():
-                        rc = subprocess.call(["taskkill", "/PID", target_proc, "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    else:
-                        img = target_proc if target_proc.lower().endswith(".exe") else f"{target_proc}.exe"
-                        rc = subprocess.call(["taskkill", "/IM", img, "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    msg = f"Sent taskkill to '{target_proc}' (rc={rc})."
-                else:
-                    if target_proc.isdigit():
-                        rc = subprocess.call(["kill", "-TERM", target_proc])
-                    else:
-                        rc = subprocess.call(["pkill", "-TERM", "-f", target_proc])
-                    msg = f"Sent SIGTERM to '{target_proc}' (rc={rc})."
-                self._send_json({"text": msg, "status": "Process signal sent."})
-            elif kind == "run_shell":
-                sh = str(pending_payload.get("shell") or "bash")
-                cmd_str = str(pending_payload.get("command") or "")
-                ok, out = execute_shell_command(sh, cmd_str)
-                self._send_json({"text": out, "status": "Shell command executed." if ok else "Shell command failed."})
+                self._send_gate_result(pending_payload, True, f"Launching Stealth Chrome on {url_arg}...",
+                                       "Browser agent running...", poll=True)
+            elif kind in ("open", "organize", "kill_process", "run_shell", "run_action"):
+                done = execute_approved_gate(pending_payload)
+                self._send_gate_result(pending_payload, done["ok"], done["text"], done["status"])
             else:
                 self._send_json({"text": "Unknown safety action.", "status": "Rejected."}, status=400)
             return
@@ -2332,8 +2348,11 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                 return
 
             if not messages:
-                if routed.get("source") in ("clock", "alarm", "reminder", "memory", "action", "os"):
+                if routed.get("source") in ("clock", "alarm", "reminder", "memory", "action", "os", "weather", "search"):
                     save_chat_turn("user", cmd)
+                if routed.get("source") in ("weather", "search") and routed.get("text"):
+                    # Lets follow-up questions refer to it. Raw command output is left out: models copy it.
+                    save_chat_turn("assistant", re.sub(r"```.*?```", "", routed["text"], flags=re.S).strip())
                 self._send_json({
                     "text": routed.get("text", ""),
                     "status": f"Completed ({routed.get('source', 'core')}).",
@@ -2376,36 +2395,13 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                     send_chunk(prefix_txt)
                     full_assistant_reply += prefix_txt
 
-                payload = {
-                    "model": BRAIN_MODEL,
-                    "stream": True,
-                    "keep_alive": OLLAMA_KEEP_ALIVE,
-                    "options": {
-                        "num_ctx": ctx_size,
-                        "num_thread": OLLAMA_NUM_THREAD,
-                        "num_predict": 450,
-                        "temperature": 0.3,
-                        "repeat_penalty": 1.15,
-                    },
-                    "messages": messages,
-                }
-
-                with requests.post(OLLAMA_CHAT_URL, json=payload, stream=True, timeout=120) as resp:
-                    resp.raise_for_status()
-                    for line in resp.iter_lines():
-                        if client_disconnected:
-                            self.close_connection = True
-                            break
-                        if not line:
-                            continue
-                        chunk = json.loads(line.decode("utf-8"))
-                        token = chunk.get("message", {}).get("content", "")
-                        if token:
-                            full_assistant_reply += token
-                            send_chunk(token)
-                            if client_disconnected:
-                                self.close_connection = True
-                                break
+                # Screen, clipboard and file contents stay on the local model unless the user opted in.
+                for token in stream_chat(messages, num_ctx=ctx_size, local_only=has_grounded_context):
+                    full_assistant_reply += token
+                    send_chunk(token)
+                    if client_disconnected:
+                        self.close_connection = True
+                        break
 
                 if full_assistant_reply.strip():
                     save_chat_turn("assistant", full_assistant_reply.strip())
@@ -2416,8 +2412,8 @@ class NovaHUDHandler(BaseHTTPRequestHandler):
                             daemon=True,
                         ).start()
 
-            except requests.exceptions.ConnectionError:
-                send_chunk("Ollama is not running. Start it with: nohup ollama serve &")
+            except LLMUnavailable as exc:
+                send_chunk(str(exc))
             except Exception as exc:
                 send_chunk(f"Error: {exc}")
             finally:
@@ -2471,25 +2467,31 @@ def prewarm_models():
         get_whisper_model()
     except Exception:
         pass
+    if gemini_configured():
+        print(f"[Prewarm] Whisper warmed. Brain: {describe_brain()}; Ollama loads only if it's needed.", flush=True)
+        return
     try:
-        requests.post(
+        resp = requests.post(
             OLLAMA_GEN_URL,
             json={
-                "model": BRAIN_MODEL,
+                "model": OLLAMA_MODEL,
                 "prompt": "",
                 "stream": False,
                 "keep_alive": OLLAMA_KEEP_ALIVE,
                 "options": {"num_ctx": OLLAMA_NUM_CTX, "num_thread": OLLAMA_NUM_THREAD},
             },
-            timeout=30,
+            timeout=120,
         )
-        print("[Prewarm] Whisper 'base' + Ollama qwen2.5:3b warmed (num_ctx=2048, keep_alive=5m).", flush=True)
-    except Exception:
-        pass
+        resp.raise_for_status()
+        print(f"[Prewarm] Whisper 'base' + Ollama {OLLAMA_MODEL} warmed.", flush=True)
+    except Exception as exc:
+        print(f"[Prewarm] Ollama {OLLAMA_MODEL} isn't ready: {exc}", flush=True)
 
 
 def main():
     init_conversation_db()
+    register_event_handlers()
+    threading.Thread(target=telemetry_loop, daemon=True).start()
     threading.Thread(target=reminder_watcher_loop, daemon=True).start()
     threading.Thread(target=idle_model_reaper_loop, daemon=True).start()
     prewarm_timer = threading.Timer(2.0, prewarm_models)

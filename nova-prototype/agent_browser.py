@@ -9,9 +9,9 @@ import threading
 import time
 import requests
 from playwright.sync_api import sync_playwright
+from core.llm import OLLAMA_MODEL as MODEL
 from vision_eye import analyze_screen_fallback
 
-MODEL = "qwen2.5:3b"
 CDP_PORT = 9222
 CDP_URL = f"http://127.0.0.1:{CDP_PORT}"
 STATUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_status.json")

@@ -6,8 +6,11 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Tuple
+
+import requests
 
 from file_rag import normalize_to_wsl_path
 
@@ -144,6 +147,75 @@ def free_web_search(query: str, max_results: int = 5) -> str:
         return "\n".join(lines)
     except Exception as exc:
         return f"Search unavailable ({exc}). Run: pip install ddgs"
+
+
+# WMO weather interpretation codes used by Open-Meteo
+_WMO_CONDITIONS = {
+    0: "clear sky", 1: "mainly clear", 2: "partly cloudy", 3: "overcast", 45: "fog", 48: "freezing fog",
+    51: "light drizzle", 53: "drizzle", 55: "heavy drizzle", 56: "light freezing drizzle", 57: "freezing drizzle",
+    61: "light rain", 63: "rain", 65: "heavy rain", 66: "light freezing rain", 67: "freezing rain",
+    71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
+    80: "light rain showers", 81: "rain showers", 82: "violent rain showers",
+    85: "light snow showers", 86: "heavy snow showers",
+    95: "thunderstorm", 96: "thunderstorm with light hail", 99: "thunderstorm with heavy hail",
+}
+
+
+def lookup_weather(city: str, lang: str = "en") -> Tuple[bool, str]:
+    """Current conditions for a city from Open-Meteo (free, no key). Returns (ok, text)."""
+    name = (city or "").strip()
+    if not name:
+        return False, "Which city?" if lang != "hinglish" else "Kis city ka weather chahiye?"
+    try:
+        geo = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": name, "count": 1, "language": "en", "format": "json"},
+            timeout=8,
+        )
+        geo.raise_for_status()
+        places = geo.json().get("results") or []
+        if not places:
+            return False, f"Couldn't find a place called '{name}'."
+        place = places[0]
+        res = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": place["latitude"],
+                "longitude": place["longitude"],
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code",
+                "timezone": "auto",
+            },
+            timeout=8,
+        )
+        res.raise_for_status()
+        now = res.json()["current"]
+        temp, feels = round(now["temperature_2m"], 1), round(now["apparent_temperature"], 1)
+        humidity, wind = round(now["relative_humidity_2m"]), round(now["wind_speed_10m"])
+        condition = _WMO_CONDITIONS.get(now["weather_code"], "unknown conditions")
+        as_of = str(now["time"])[-5:]
+    except requests.exceptions.RequestException as exc:
+        return False, f"Weather service unavailable ({type(exc).__name__})."
+    except (KeyError, TypeError, ValueError):
+        return False, "The weather service returned an unexpected response."
+
+    # The region is always shown so a same-named city elsewhere is easy to spot.
+    region = ", ".join(dict.fromkeys(p for p in (place.get("admin1"), place.get("country")) if p))
+    where = f"{place.get('name', name)} ({region})" if region else place.get("name", name)
+    where = unicodedata.normalize("NFKD", where).encode("ascii", "ignore").decode()  # Virār -> Virar
+    if lang == "hinglish":
+        return True, (
+            f"{where} me abhi {temp}°C hai, feels like {feels}°C. {condition.capitalize()}, "
+            f"humidity {humidity}%, hawa {wind} km/h. ({as_of} local time)"
+        )
+    return True, (
+        f"{where}: {temp}°C, feels like {feels}°C. {condition.capitalize()}, "
+        f"humidity {humidity}%, wind {wind} km/h. (as of {as_of} local time)"
+    )
+
+
+def get_weather(city: str, lang: str = "en") -> str:
+    """Current weather for a city as one readable line."""
+    return lookup_weather(city, lang)[1]
 
 
 def safe_open_linux_app(app_or_path: str) -> str:

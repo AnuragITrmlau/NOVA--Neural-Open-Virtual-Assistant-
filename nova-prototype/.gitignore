@@ -18,3 +18,8 @@ agent_status.json
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Secrets & learned runtime data
+.env
+memory/skills_cache.json
+memory/skills_cache.tmp

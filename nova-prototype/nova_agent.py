@@ -16,10 +16,8 @@ from tools_os import free_web_search, inspect_folder, organize_folder_safe, safe
 from agent_browser import run_multi_step_task
 from core.action_loader import match_and_run_action, reload_actions
 from core.plugin_loader import reload_plugins
-from core.router import execute_shell_command, route_command
-
-OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
-BRAIN_MODEL = "qwen2.5:3b"
+from core.llm import LLMUnavailable, describe_brain, stream_chat
+from core.router import continue_after_gate, execute_approved_gate, route_command
 
 SYSTEM_PROMPT = """You are NOVA, a calm, smart Linux Desktop AI assistant.
 Reply in the same language style the user uses (simple English or natural Hinglish) using clear, short numbered steps (1, 2, 3) with zero confusing jargon.
@@ -127,29 +125,17 @@ def stream_local_ollama(
     full_user_msg = "\n\n".join(context_parts + [f"USER REQUEST: {user_prompt}"])
 
     now_str = datetime.now().strftime("%A, %B %d, %Y %I:%M %p")
-    payload = {
-        "model": BRAIN_MODEL,
-        "stream": True,
-        "options": {"num_ctx": 4096, "temperature": 0.25},
-        "messages": [
-            {"role": "system", "content": f"{SYSTEM_PROMPT}\nCurrent local date & time: {now_str}"},
-            {"role": "user", "content": full_user_msg},
-        ],
-    }
+    messages = [
+        {"role": "system", "content": f"{SYSTEM_PROMPT}\nCurrent local date & time: {now_str}"},
+        {"role": "user", "content": full_user_msg},
+    ]
 
     print("\nNOVA > ", end="", flush=True)
     full_reply = []
-    with requests.post(OLLAMA_CHAT_URL, json=payload, stream=True, timeout=120) as resp:
-        resp.raise_for_status()
-        for line in resp.iter_lines():
-            if not line:
-                continue
-            chunk = json.loads(line.decode("utf-8"))
-            token = chunk.get("message", {}).get("content", "")
-            if token:
-                sys.stdout.write(token)
-                sys.stdout.flush()
-                full_reply.append(token)
+    for token in stream_chat(messages, num_ctx=4096):
+        sys.stdout.write(token)
+        sys.stdout.flush()
+        full_reply.append(token)
     print()
     return "".join(full_reply)
 
@@ -197,7 +183,7 @@ def main() -> None:
     loaded_actions = reload_actions()
     loaded_plugins = reload_plugins()
     print("==================================================================")
-    print(f" NOVA Phase 3 Active | Local Model: {BRAIN_MODEL} (Multi-Step + Auto-Search)")
+    print(f" NOVA Phase 3 Active | Brain: {describe_brain()} (Multi-Step + Auto-Search)")
     print(f" Loaded Actions: {', '.join(loaded_actions.keys()) or 'none'} | Plugins: {len(loaded_plugins)}")
     print(" Commands:")
     print("   scan <https://url> <question>  -> Live-scan website & explain")
@@ -230,7 +216,7 @@ def main() -> None:
                 print(f"  #{r['id']} ({r['category']}, hits={r['hits']}): {r['rule']}")
             continue
 
-        if raw.lower().startswith("forget "):
+        if raw.lower().startswith("forget ") and not raw.lower().startswith("forget skill "):
             try:
                 rid = int(raw.split(" ", 1)[1].strip())
                 ok = brain.forget_rule(rid)
@@ -284,8 +270,8 @@ def main() -> None:
             rules = brain.recall_relevant_rules(question)
             try:
                 stream_local_ollama(question, rules, live_ui, None)
-            except requests.exceptions.ConnectionError:
-                print("\n[Error] Ollama is not running. Start it with: nohup ollama serve &")
+            except LLMUnavailable as exc:
+                print(f"\n[Error] {exc}")
             continue
 
         if raw.lower() in {"reload actions", "reload plugins"}:
@@ -306,19 +292,24 @@ def main() -> None:
 
         if routed.get("requires_approval") and routed_data.get("gate") and not routed_data.get("messages"):
             gate = routed_data["gate"]
-            confirm = input(f"[Safety Gate] {gate['message']} (y/n): ").strip().lower()
-            if confirm != "y":
-                print("Cancelled safely.")
-            elif gate.get("kind") == "open":
-                from win_bridge import launch_resolved_target
-                print(launch_resolved_target(gate["resolved_target"], gate["label"]))
-            elif gate.get("kind") == "organize":
-                from tools_os import execute_folder_organization
-                from pathlib import Path
-                print(execute_folder_organization([(Path(s), Path(d)) for s, d in gate["plan"]]))
-            elif gate.get("kind") == "run_shell":
-                _, out = execute_shell_command(gate.get("shell", "bash"), gate.get("command", ""))
-                print(out)
+            if routed.get("text") and routed["text"] != gate["message"]:
+                print(f"\nNOVA > {routed['text']}")
+            while True:
+                if input(f"[Safety Gate] {gate['message']} (y/n): ").strip().lower() != "y":
+                    print("Cancelled safely.")
+                    break
+                if gate.get("kind") == "browser":
+                    done = {"ok": True, "text": _run_browser_safe(gate["url"], gate["goal"])}
+                else:
+                    done = execute_approved_gate(gate)
+                print(done["text"])
+                follow = continue_after_gate(gate, done["ok"], done["text"])
+                if not follow:
+                    break
+                if not follow["requires_approval"]:
+                    print(f"\nNOVA > {follow['text']}")
+                    break
+                gate = follow["data"]["gate"]
             continue
 
         messages = routed_data.get("messages")
@@ -328,26 +319,17 @@ def main() -> None:
 
         last_prompt = raw
         try:
-            payload = {
-                "model": BRAIN_MODEL,
-                "stream": True,
-                "options": {"num_ctx": int(routed_data.get("num_ctx") or 2048), "temperature": 0.25},
-                "messages": messages,
-            }
             print("\nNOVA > ", end="", flush=True)
-            with requests.post(OLLAMA_CHAT_URL, json=payload, stream=True, timeout=120) as resp:
-                resp.raise_for_status()
-                for line in resp.iter_lines():
-                    if not line:
-                        continue
-                    chunk = json.loads(line.decode("utf-8"))
-                    token = chunk.get("message", {}).get("content", "")
-                    if token:
-                        sys.stdout.write(token)
-                        sys.stdout.flush()
+            for token in stream_chat(
+                messages,
+                num_ctx=int(routed_data.get("num_ctx") or 2048),
+                local_only=bool(routed_data.get("has_grounded_context")),
+            ):
+                sys.stdout.write(token)
+                sys.stdout.flush()
             print()
-        except requests.exceptions.ConnectionError:
-            print("\n[Error] Ollama is not running. Start it with: nohup ollama serve &")
+        except LLMUnavailable as exc:
+            print(f"\n[Error] {exc}")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from typing import Tuple
 import requests
 
 from core.action_loader import ACTIONS_DIR, reload_actions
+from core.llm import OLLAMA_GEN_URL, OLLAMA_MODEL
 
 TOOL_NAME = "self_evolution"
 DESCRIPTION = "Synthesize, AST-validate, security-check, and hot-load new NOVA action modules into actions/."
@@ -17,9 +18,6 @@ DESCRIPTION = "Synthesize, AST-validate, security-check, and hot-load new NOVA a
 PATTERNS = [
     re.compile(r"^\s*(?:create\s+a\s+tool\s+to|synthesize\s+a\s+tool\s+for|evolve\s+capability)\s+(.+)$", re.IGNORECASE),
 ]
-
-OLLAMA_GEN_URL = "http://localhost:11434/api/generate"
-BRAIN_MODEL = "qwen2.5:3b"
 
 BLOCKED_CALL_NAMES = {
     "eval",
@@ -219,7 +217,7 @@ Requirements:
         res = requests.post(
             OLLAMA_GEN_URL,
             json={
-                "model": BRAIN_MODEL,
+                "model": OLLAMA_MODEL,
                 "prompt": prompt,
                 "stream": False,
                 "options": {"temperature": 0.1, "num_ctx": 2048, "num_predict": 350},

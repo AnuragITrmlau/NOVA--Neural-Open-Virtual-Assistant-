@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # NOVA (Neural Open Virtual Assistant) — Phase 2 Linux/WSL Setup Script
-# Configured for: 8GB RAM Linux Laptop (CPU Only)
-# Brain Model: qwen2.5:3b | Vision Fallback: moondream | Memory: nomic-embed-text
+# Configured for: CPU-only laptop. qwen2.5:7b needs ~6GB free RAM; set OLLAMA_MODEL=qwen2.5:3b if you have less.
+# Brain Model: qwen2.5:7b | Vision Fallback: moondream | Memory: nomic-embed-text
 # ==============================================================================
 set -e
 
@@ -24,9 +24,9 @@ if ! curl -s http://localhost:11434 > /dev/null 2>&1; then
   sleep 3
 fi
 
-echo "[3/5] Pulling CPU-safe free models for 8GB RAM (CPU)..."
+echo "[3/5] Pulling free local models (CPU)..."
 export OLLAMA_MAX_LOADED_MODELS=1
-ollama pull qwen2.5:3b
+ollama pull "${OLLAMA_MODEL:-qwen2.5:7b}"
 ollama pull nomic-embed-text
 ollama pull moondream
 

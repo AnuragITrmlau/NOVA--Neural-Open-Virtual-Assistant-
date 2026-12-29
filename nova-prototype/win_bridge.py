@@ -2,6 +2,7 @@
 NOVA Phase 11: Windows Native App Launcher, Clipboard Bridge, RapidOCR Screen Reader & System Controls
 """
 import base64
+import html
 import json
 import os
 import re
@@ -130,7 +131,11 @@ def _run_ps_encoded(ps_script: str, timeout: int = 12) -> tuple[int, str, str]:
         text=True,
         timeout=timeout,
     )
+    # PowerShell wraps redirected errors in CLIXML: keep the error text, drop the wrapper.
+    errors = "".join(re.findall(r'<S S="Error">(.*?)</S>', proc.stderr or "", flags=re.S))
+    errors = html.unescape(re.sub(r"(?:_x000D_)?_x000A_", "\n", errors)).strip()
     clean_err = re.sub(r"#<\s*CLIXML\s*<Objs.*?</Objs>", "", proc.stderr or "", flags=re.S).strip()
+    clean_err = "\n".join(part for part in (errors, clean_err) if part)
     return proc.returncode, (proc.stdout or "").strip(), clean_err
 
 
